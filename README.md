@@ -51,13 +51,41 @@ publish packages for this router's processor family yet.
 Back up your router while it still runs GL.iNet's firmware. The backup includes your unit's own Wi-Fi
 calibration, which can't be downloaded again if it is lost. To make one:
 
-1. With SSH access to the router at its stock address, copy each flash partition to your computer:
+1. Connect your computer to the router and copy each flash partition over SSH, using the commands for
+   your system below. Run them one line at a time. SSH asks for the router's admin password for every
+   file, and the whole backup takes about 535 MB.
+
+   **Linux or macOS**, in a terminal:
 
    ```sh
    mkdir be3600-backup && cd be3600-backup
    ssh root@192.168.8.1 cat /proc/mtd > proc-mtd.txt
    for n in $(seq 0 15); do ssh root@192.168.8.1 cat /dev/mtd$n > mtd$n.bin; done
    ```
+
+   Then check the calibration partition, `mtd11`. This prints `OK` if your copy matches the router:
+
+   ```sh
+   ssh root@192.168.8.1 cat /dev/mtd11 | cmp - mtd11.bin && echo OK
+   ```
+
+   **Windows 10 or 11**, in Command Prompt (`cmd`). Don't use PowerShell for this, because some
+   versions damage binary files when saving them this way.
+
+   ```bat
+   mkdir be3600-backup && cd be3600-backup
+   ssh root@192.168.8.1 cat /proc/mtd > proc-mtd.txt
+   for /L %n in (0,1,15) do ssh root@192.168.8.1 cat /dev/mtd%n > mtd%n.bin
+   ```
+
+   Then check the calibration partition, `mtd11`. Both commands should print the same long checksum:
+
+   ```bat
+   ssh root@192.168.8.1 sha256sum /dev/mtd11
+   certutil -hashfile mtd11.bin SHA256
+   ```
+
+   If Windows can't find `ssh`, add **OpenSSH Client** under **Optional features** in Settings.
 
 2. Store the backup somewhere safe and private. It contains your unit's serial number and addresses.
 3. Download GL.iNet's firmware for the GL-BE3600 from <https://dl.gl-inet.com>, in case you want to
