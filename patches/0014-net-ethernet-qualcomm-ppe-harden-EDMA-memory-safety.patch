@@ -1,0 +1,2474 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JiaY-shi <shi05275@163.com>
+Date: Tue, 22 Sep 2026 16:16:28 +0800
+Subject: [PATCH] net: ethernet: qualcomm: ppe: harden EDMA memory safety
+
+Track TX DMA mappings until completion and only recycle descriptors after their completions have released the associated mappings.
+
+Validate RX descriptor lengths and fragment chains, harden ring and IRQ unwind paths, use standard NAPI weights, and complete teardown in resource acquisition order. Extend the existing RX ownership fix so malformed or unmapped input cannot reuse a freed buffer.
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+
+diff --git a/target/linux/qualcommbe/patches-6.18/0371-net-ethernet-qualcomm-ppe-fix-freed-skb-reuse-in-rx-reaping.patch b/target/linux/qualcommbe/patches-6.18/0371-net-ethernet-qualcomm-ppe-fix-freed-skb-reuse-in-rx-reaping.patch
+index bb6a08054b207012635a7b5de9d18ecb522908ec..72d91a4915d4c2f7660423cd3eb8232b04ab09d5 100644
+--- a/target/linux/qualcommbe/patches-6.18/0371-net-ethernet-qualcomm-ppe-fix-freed-skb-reuse-in-rx-reaping.patch
++++ b/target/linux/qualcommbe/patches-6.18/0371-net-ethernet-qualcomm-ppe-fix-freed-skb-reuse-in-rx-reaping.patch
+@@ -1,5 +1,5 @@
+ From: Kenneth Kasilag <kenneth@kasilag.me>
+-Subject: [PATCH] net: ethernet: qualcomm: ppe: fix Rx skb ownership bugs
++Subject: [PATCH] net: ethernet: qualcomm: ppe: harden Rx buffer lifecycle
+ 
+ The Rx reaping loop keeps the skb belonging to the next descriptor in
+ next_skb, but only the paths that deliver the current frame reload it.
+@@ -25,8 +25,48 @@ segment processing operate only on the live head skb.  Finally, leave a
+ linear skb rejected by pskb_may_pull() owned by the reap loop; freeing it
+ in both the helper and its caller otherwise double-frees it.
+ 
++Release an incomplete scatter frame retained by a descriptor ring during
++teardown as well.
++
++Finally, edma_cfg_rx_napi_delete() already disables each registered NAPI
++instance.  Do not disable the same instances immediately before calling
++it, as napi_disable() calls must pair with napi_enable() calls.
++
+ Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
++Co-developed-by: JiaY-shi <shi05275@163.com>
++Signed-off-by: JiaY-shi <shi05275@163.com>
+ ---
++--- a/drivers/net/ethernet/qualcomm/ppe/edma.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma.c
++@@ -743,6 +743,5 @@ static int edma_hw_configure(void)
++ edma_cfg_rx_rps_hash_map_failed:
++ configure_ucast_prio_map_tbl_failed:
++-	edma_cfg_rx_napi_disable();
++ 	edma_cfg_rx_napi_delete();
++ 	edma_cfg_rx_rings_disable();
++ edma_cfg_rx_rings_failed:
++@@ -799,7 +798,6 @@ void edma_destroy(struct ppe_device *ppe
++ 	kfree(edma_ctx->intr_info.intr_rx);
++ 	kfree(edma_ctx->intr_info.intr_txcmpl);
++ 
++-	edma_cfg_rx_napi_disable();
++ 	edma_cfg_rx_napi_delete();
++ 	edma_cfg_rx_rings_disable();
++ 	edma_cfg_rx_rings_cleanup();
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
++@@ -543,6 +543,11 @@ static void edma_cfg_rx_desc_ring_cleanu
++ 		dev_kfree_skb_any(skb);
++ 	}
++ 
+++	dev_kfree_skb_any(rxdesc_ring->head);
+++	rxdesc_ring->head = NULL;
+++	rxdesc_ring->last = NULL;
+++	rxdesc_ring->pdesc_head = NULL;
+++
++ 	/* Update the consumer index */
++ 	reg = EDMA_BASE_OFFSET + EDMA_REG_RXDESC_CONS_IDX(rxdesc_ring->ring_id);
++ 	regmap_write(regmap, reg, cons_idx);
+ --- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
+ +++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
+ @@ -150,8 +150,7 @@ static inline uint8_t edma_rx_checksum_v
+@@ -108,4 +148,4 @@ Signed-off-by: Kenneth Kasilag <kenneth@kasilag.me>
+ -
+  		/* Handle scatter frame processing for first/middle/last segments. */
+  		page_mode ? edma_rx_handle_nr_frags(rxdesc_ring, rxdesc_pri, skb) :
+- 			edma_rx_handle_frag_list(rxdesc_ring, rxdesc_pri, skb);
++			edma_rx_handle_frag_list(rxdesc_ring, rxdesc_pri, skb);
+diff --git a/target/linux/qualcommbe/patches-6.18/0531-net-ethernet-qualcomm-ppe-track-TX-DMA-mappings.patch b/target/linux/qualcommbe/patches-6.18/0531-net-ethernet-qualcomm-ppe-track-TX-DMA-mappings.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..e801b9a241fa710d6df1ada4fa0844628580bae3
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/0531-net-ethernet-qualcomm-ppe-track-TX-DMA-mappings.patch
+@@ -0,0 +1,664 @@
++From: JiaY-shi <shi05275@163.com>
++Subject: [PATCH] net: ethernet: qualcomm: ppe: track TX DMA mappings
++
++The TX path maps skb heads and fragments with the DMA API, but completion
++reconstructs DMA addresses with virt_to_phys().  That is not the address
++returned by dma_map_single() or skb_frag_dma_map(), and the fragment case
++even translates the skb_frag_t metadata rather than the fragment data.
++It also skips unmapping every descriptor carrying the MORE bit.
++
++Keep software DMA state alongside each TX descriptor.  Return that state
++through the opaque completion field, unmap every completed segment with
++the matching DMA API and length, and free the skb only when its final
++descriptor completes.  Use the same state to unwind partial scatter-gather
++mapping failures and outstanding descriptors during ring teardown.
++
++This prevents leaked mappings and invalid cache maintenance on
++non-coherent IPQ53xx/IPQ95xx systems.
++
++Signed-off-by: JiaY-shi <shi05275@163.com>
++---
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
++index 0001a45..7dddf0f 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
++@@ -24,9 +24,6 @@ static void edma_cfg_txcmpl_ring_cleanup(struct edma_txcmpl_ring *txcmpl_ring)
++ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
++ 	struct device *dev =  ppe_dev->dev;
++ 
++-	/* Free any buffers assigned to any descriptors. */
++-	edma_tx_complete(EDMA_TX_RING_SIZE - 1, txcmpl_ring);
++-
++ 	/* Free Tx cmpl ring descriptors. */
++ 	dma_free_coherent(dev, sizeof(struct edma_txcmpl_desc)
++ 			  * txcmpl_ring->count, txcmpl_ring->desc,
++@@ -55,29 +52,11 @@ static int edma_cfg_txcmpl_ring_setup(struct edma_txcmpl_ring *txcmpl_ring)
++ static void edma_cfg_tx_desc_ring_cleanup(struct edma_txdesc_ring *txdesc_ring)
++ {
++ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
++-	struct regmap *regmap = ppe_dev->regmap;
++-	struct edma_txdesc_pri *txdesc = NULL;
++ 	struct device *dev =  ppe_dev->dev;
++-	u32 prod_idx, cons_idx, data, reg;
++-	struct sk_buff *skb = NULL;
++-
++-	/* Free any buffers assigned to any descriptors. */
++-	reg = EDMA_BASE_OFFSET + EDMA_REG_TXDESC_PROD_IDX(txdesc_ring->id);
++-	regmap_read(regmap, reg, &data);
++-	prod_idx = data & EDMA_TXDESC_PROD_IDX_MASK;
++-
++-	reg = EDMA_BASE_OFFSET + EDMA_REG_TXDESC_CONS_IDX(txdesc_ring->id);
++-	regmap_read(regmap, reg, &data);
++-	cons_idx = data & EDMA_TXDESC_CONS_IDX_MASK;
++-
++-	/* Walk active list, obtain skb from descriptor and free it. */
++-	while (cons_idx != prod_idx) {
++-		txdesc = EDMA_TXDESC_PRI_DESC(txdesc_ring, cons_idx);
++-		skb = (struct sk_buff *)EDMA_TXDESC_OPAQUE_GET(txdesc);
++-		dev_kfree_skb_any(skb);
++ 
++-		cons_idx = ((cons_idx + 1) & EDMA_TX_RING_SIZE_MASK);
++-	}
+++	edma_tx_ring_buffers_cleanup(txdesc_ring);
+++	kvfree(txdesc_ring->buf);
+++	txdesc_ring->buf = NULL;
++ 
++ 	/* Free Tx ring descriptors. */
++ 	dma_free_coherent(dev, (sizeof(struct edma_txdesc_pri)
++@@ -124,6 +103,22 @@ static int edma_cfg_tx_desc_ring_setup(struct edma_txdesc_ring *txdesc_ring)
++ 		return -ENOMEM;
++ 	}
++ 
+++	txdesc_ring->buf = kvcalloc(txdesc_ring->count,
+++				    sizeof(*txdesc_ring->buf), GFP_KERNEL);
+++	if (unlikely(!txdesc_ring->buf)) {
+++		dma_free_coherent(dev, sizeof(struct edma_txdesc_sec) *
+++				  txdesc_ring->count, txdesc_ring->sdesc,
+++				  txdesc_ring->sdma);
+++		txdesc_ring->sdesc = NULL;
+++		txdesc_ring->sdma = 0;
+++		dma_free_coherent(dev, sizeof(struct edma_txdesc_pri) *
+++				  txdesc_ring->count, txdesc_ring->pdesc,
+++				  txdesc_ring->pdma);
+++		txdesc_ring->pdesc = NULL;
+++		txdesc_ring->pdma = 0;
+++		return -ENOMEM;
+++	}
+++
++ 	return 0;
++ }
++ 
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_tx.c b/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
++index 9421906..3279265 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
++@@ -85,6 +85,67 @@ enum edma_tx_gso_status edma_tx_gso_segment(struct sk_buff *skb,
++ 	return EDMA_TX_GSO_SUCCEED;
++ }
++ 
+++static void edma_tx_buffer_unmap(struct edma_tx_buffer *buf)
+++{
+++	struct device *dev = edma_ctx->ppe_dev->dev;
+++
+++	if (!buf->mapped)
+++		return;
+++
+++	if (buf->page)
+++		dma_unmap_page(dev, buf->dma, buf->len, DMA_TO_DEVICE);
+++	else
+++		dma_unmap_single(dev, buf->dma, buf->len, DMA_TO_DEVICE);
+++
+++	buf->dma = 0;
+++	buf->len = 0;
+++	buf->mapped = false;
+++	buf->page = false;
+++}
+++
+++static void edma_tx_buffer_set(struct edma_txdesc_ring *txdesc_ring,
+++			       struct edma_txdesc_pri *txdesc,
+++			       dma_addr_t dma, u32 len, bool page)
+++{
+++	u32 index = txdesc - txdesc_ring->pdesc;
+++	struct edma_tx_buffer *buf = &txdesc_ring->buf[index];
+++
+++	WARN_ON_ONCE(buf->mapped || buf->skb);
+++	buf->dma = dma;
+++	buf->len = len;
+++	buf->mapped = true;
+++	buf->page = page;
+++	EDMA_TXDESC_OPAQUE_SET(txdesc, buf);
+++}
+++
+++static void edma_tx_unmap_range(struct edma_txdesc_ring *txdesc_ring,
+++				u32 start, u32 end)
+++{
+++	while (start != end) {
+++		struct edma_tx_buffer *buf = &txdesc_ring->buf[start];
+++
+++		edma_tx_buffer_unmap(buf);
+++		buf->skb = NULL;
+++		start = (start + 1) & EDMA_TX_RING_SIZE_MASK;
+++	}
+++}
+++
+++void edma_tx_ring_buffers_cleanup(struct edma_txdesc_ring *txdesc_ring)
+++{
+++	u32 i;
+++
+++	if (!txdesc_ring->buf)
+++		return;
+++
+++	for (i = 0; i < txdesc_ring->count; i++) {
+++		struct edma_tx_buffer *buf = &txdesc_ring->buf[i];
+++
+++		edma_tx_buffer_unmap(buf);
+++		dev_kfree_skb_any(buf->skb);
+++		buf->skb = NULL;
+++	}
+++}
+++
++ /**
++  * edma_tx_complete - Reap Tx completion descriptors.
++  * @work_to_do: Work to do.
++@@ -100,13 +161,12 @@ u32 edma_tx_complete(u32 work_to_do, struct edma_txcmpl_ring *txcmpl_ring)
++ 	struct edma_txcmpl_stats *txcmpl_stats = &txcmpl_ring->txcmpl_stats;
++ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
++ 	struct regmap *regmap = ppe_dev->regmap;
++-	u32 cons_idx, end_idx, data, cpu_id, queue_id;
+++	u32 cons_idx, data, cpu_id, queue_id;
++ 	struct device *dev = ppe_dev->dev;
++ 	u32 avail, count, txcmpl_errors;
++ 	struct edma_txcmpl_desc *txcmpl;
++-	u32 prod_idx = 0, more_bit = 0;
+++	u32 prod_idx = 0;
++ 	struct netdev_queue *nq;
++-	struct sk_buff *skb;
++ 	u32 reg;
++ 
++ 	cons_idx = txcmpl_ring->cons_idx;
++@@ -136,26 +196,26 @@ u32 edma_tx_complete(u32 work_to_do, struct edma_txcmpl_ring *txcmpl_ring)
++ 
++ 	count = avail;
++ 
++-	end_idx = (cons_idx + avail) & EDMA_TX_RING_SIZE_MASK;
++ 	txcmpl = EDMA_TXCMPL_DESC(txcmpl_ring, cons_idx);
++ 
++ 	while (likely(avail--)) {
++-		/* The last descriptor holds the SKB pointer for scattered frames.
++-		 * So skip the descriptors with more bit set.
++-		 */
++-		more_bit = EDMA_TXCMPL_MORE_BIT_GET(txcmpl);
++-		if (unlikely(more_bit)) {
+++		struct edma_tx_buffer *buf =
+++			(struct edma_tx_buffer *)EDMA_TXCMPL_OPAQUE_GET(txcmpl);
+++		bool more = EDMA_TXCMPL_MORE_BIT_GET(txcmpl);
+++		struct sk_buff *skb = NULL;
+++
+++		txcmpl_errors = EDMA_TXCOMP_RING_ERROR_GET(txcmpl->word3);
+++		if (unlikely(txcmpl_errors)) {
+++			if (net_ratelimit())
+++				dev_err(dev, "Error 0x%0x observed in tx complete %d ring\n",
+++					txcmpl_errors, txcmpl_ring->id);
+++
++ 			u64_stats_update_begin(&txcmpl_stats->syncp);
++-			++txcmpl_stats->desc_with_more_bit;
+++			++txcmpl_stats->errors;
++ 			u64_stats_update_end(&txcmpl_stats->syncp);
++-			cons_idx = ((cons_idx + 1) & EDMA_TX_RING_SIZE_MASK);
++-			txcmpl = EDMA_TXCMPL_DESC(txcmpl_ring, cons_idx);
++-			continue;
++ 		}
++ 
++-		/* Find and free the skb for Tx completion. */
++-		skb = (struct sk_buff *)EDMA_TXCMPL_OPAQUE_GET(txcmpl);
++-		if (unlikely(!skb)) {
+++		if (unlikely(!buf || !buf->mapped)) {
++ 			if (net_ratelimit())
++ 				dev_warn(dev, "Invalid cons_idx:%u prod_idx:%u word2:%x word3:%x\n",
++ 					 cons_idx, prod_idx, txcmpl->word2, txcmpl->word3);
++@@ -163,40 +223,32 @@ u32 edma_tx_complete(u32 work_to_do, struct edma_txcmpl_ring *txcmpl_ring)
++ 			u64_stats_update_begin(&txcmpl_stats->syncp);
++ 			++txcmpl_stats->invalid_buffer;
++ 			u64_stats_update_end(&txcmpl_stats->syncp);
++-		} else {
+++			goto next;
+++		}
++ 
++-			/* Retrieve pool id for unmapping.
++-			 * 0 for linear skb and (pool id - 1) represents nr_frag index.
++-			 */
++-			if (!EDMA_TXCOMP_POOL_ID_GET(txcmpl)) {
++-				dma_unmap_single(dev, virt_to_phys(skb->data),
++-						 skb_headlen(skb), DMA_TO_DEVICE);
++-			} else {
++-				u8 frag_index = (EDMA_TXCOMP_POOL_ID_GET(txcmpl) - 1);
++-				skb_frag_t *frag = &skb_shinfo(skb)->frags[frag_index];
++-
++-				dma_unmap_page(dev, virt_to_phys(frag),
++-					       PAGE_SIZE, DMA_TO_DEVICE);
++-			}
+++		skb = buf->skb;
+++		edma_tx_buffer_unmap(buf);
+++		buf->skb = NULL;
++ 
+++		if (more) {
+++			u64_stats_update_begin(&txcmpl_stats->syncp);
+++			++txcmpl_stats->desc_with_more_bit;
+++			u64_stats_update_end(&txcmpl_stats->syncp);
+++		} else if (unlikely(!skb)) {
+++			if (net_ratelimit())
+++				dev_warn(dev, "Missing skb at cons_idx:%u word2:%x\n",
+++					 cons_idx, txcmpl->word2);
+++			u64_stats_update_begin(&txcmpl_stats->syncp);
+++			++txcmpl_stats->invalid_buffer;
+++			u64_stats_update_end(&txcmpl_stats->syncp);
+++		} else {
++ 			dev_dbg(dev, "TXCMPL: skb:%pK, skb->len %d, skb->data_len %d, cons_idx:%d prod_idx:%d word2:0x%x word3:0x%x\n",
++ 				skb, skb->len, skb->data_len, cons_idx, prod_idx,
++ 				txcmpl->word2, txcmpl->word3);
++-
++-			txcmpl_errors = EDMA_TXCOMP_RING_ERROR_GET(txcmpl->word3);
++-			if (unlikely(txcmpl_errors)) {
++-				if (net_ratelimit())
++-					dev_err(dev, "Error 0x%0x observed in tx complete %d ring\n",
++-						txcmpl_errors, txcmpl_ring->id);
++-
++-				u64_stats_update_begin(&txcmpl_stats->syncp);
++-				++txcmpl_stats->errors;
++-				u64_stats_update_end(&txcmpl_stats->syncp);
++-			}
++-
++ 			dev_kfree_skb(skb);
++ 		}
++ 
+++next:
++ 		cons_idx = ((cons_idx + 1) & EDMA_TX_RING_SIZE_MASK);
++ 		txcmpl = EDMA_TXCMPL_DESC(txcmpl_ring, cons_idx);
++ 	}
++@@ -300,51 +352,21 @@ irqreturn_t edma_tx_handle_irq(int irq, void *ctx)
++ 	return IRQ_HANDLED;
++ }
++ 
++-static void edma_tx_dma_unmap_frags(struct sk_buff *skb, u32 nr_frags)
+++static int edma_tx_skb_nr_frags(struct edma_txdesc_ring *txdesc_ring,
+++				struct edma_txdesc_pri **txdesc,
+++				struct sk_buff *skb, u32 *hw_next_to_use,
+++				u32 *num_descs)
++ {
++ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
++-	struct device *dev = ppe_dev->dev;
++-	u32 buf_len = 0;
++-	u8 i = 0;
++-
++-	for (i = 0; i < skb_shinfo(skb)->nr_frags - nr_frags; i++) {
++-		skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
++-
++-		/* DMA mapping was not done for zero size segments. */
++-		buf_len = skb_frag_size(frag);
++-		if (unlikely(buf_len == 0))
++-			continue;
++-
++-		dma_unmap_page(dev, virt_to_phys(frag), PAGE_SIZE,
++-			       DMA_TO_DEVICE);
++-	}
++-}
++-
++-static u32 edma_tx_skb_nr_frags(struct edma_txdesc_ring *txdesc_ring,
++-				struct edma_txdesc_pri **txdesc, struct sk_buff *skb,
++-				u32 *hw_next_to_use, u32 *invalid_frag)
++-{
++-	u32 nr_frags = 0, buf_len = 0, num_descs = 0, start_idx = 0, end_idx = 0;
++-	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
++-	u32 start_hw_next_to_use = *hw_next_to_use;
++ 	struct edma_txdesc_pri *txd = *txdesc;
++ 	struct device *dev = ppe_dev->dev;
+++	u32 nr_frags = skb_shinfo(skb)->nr_frags;
++ 	u8 i = 0;
++ 
++-	/* Hold onto the index mapped to *txdesc.
++-	 * This will be the index previous to that of current *hw_next_to_use.
++-	 */
++-	start_idx = (((*hw_next_to_use) + EDMA_TX_RING_SIZE_MASK)
++-		& EDMA_TX_RING_SIZE_MASK);
++-
++-	/* Handle if the skb has nr_frags. */
++-	nr_frags = skb_shinfo(skb)->nr_frags;
++-	num_descs = nr_frags;
++-	i = 0;
++-
++ 	while (nr_frags--) {
++ 		skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
++ 		dma_addr_t buff_addr;
+++		u32 buf_len;
++ 
++ 		buf_len = skb_frag_size(frag);
++ 
++@@ -353,7 +375,6 @@ static u32 edma_tx_skb_nr_frags(struct edma_txdesc_ring *txdesc_ring,
++ 		 * if there is nothing but header in the primary segment.
++ 		 */
++ 		if (unlikely(buf_len == 0)) {
++-			num_descs--;
++ 			i++;
++ 			continue;
++ 		}
++@@ -370,27 +391,23 @@ static u32 edma_tx_skb_nr_frags(struct edma_txdesc_ring *txdesc_ring,
++ 					     DMA_TO_DEVICE);
++ 		if (dma_mapping_error(dev, buff_addr)) {
++ 			dev_dbg(dev, "Unable to dma first descriptor for nr_frags tx\n");
++-			*hw_next_to_use = start_hw_next_to_use;
++-			*invalid_frag = nr_frags;
++-			return 0;
+++			return -ENOMEM;
++ 		}
++ 
++ 		EDMA_TXDESC_BUFFER_ADDR_SET(txd, buff_addr);
++ 		EDMA_TXDESC_DATA_LEN_SET(txd, buf_len);
++ 		EDMA_TXDESC_POOL_ID_SET(txd, (i + 1));
+++		edma_tx_buffer_set(txdesc_ring, txd, buff_addr, buf_len, true);
++ 
++ 		*hw_next_to_use = ((*hw_next_to_use + 1) & EDMA_TX_RING_SIZE_MASK);
+++		(*num_descs)++;
++ 		i++;
++ 	}
++ 
++ 	EDMA_TXDESC_ENDIAN_SET(txd);
++-
++-	/* This will be the index previous to that of current *hw_next_to_use. */
++-	end_idx = (((*hw_next_to_use) + EDMA_TX_RING_SIZE_MASK) & EDMA_TX_RING_SIZE_MASK);
++-
++ 	*txdesc = txd;
++ 
++-	return num_descs;
+++	return 0;
++ }
++ 
++ static void edma_tx_fill_desc(struct edma_port_priv *port_priv,
++@@ -468,76 +485,36 @@ static struct edma_txdesc_pri *edma_tx_skb_first_desc(struct edma_port_priv *por
++ 
++ 	/* Set packet length in the descriptor. */
++ 	EDMA_TXDESC_DATA_LEN_SET(txd, buf_len);
+++	edma_tx_buffer_set(txdesc_ring, txd, buff_addr, buf_len, false);
++ 	*hw_next_to_use = (*hw_next_to_use + 1) & EDMA_TX_RING_SIZE_MASK;
++ 
++ 	return txd;
++ }
++ 
++-static void edma_tx_handle_dma_err(struct sk_buff *skb, u32 num_sg_frag_list)
++-{
++-	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
++-	struct device *dev = ppe_dev->dev;
++-	struct sk_buff *iter_skb = NULL;
++-	u32 cnt_sg_frag_list = 0;
++-
++-	/* Walk through all fraglist skbs. */
++-	skb_walk_frags(skb, iter_skb) {
++-		if (skb_headlen(iter_skb)) {
++-			dma_unmap_single(dev, virt_to_phys(iter_skb->data),
++-					 skb_headlen(iter_skb), DMA_TO_DEVICE);
++-			cnt_sg_frag_list += 1;
++-		}
++-
++-		if (cnt_sg_frag_list == num_sg_frag_list)
++-			return;
++-
++-		/* skb fraglist skb had nr_frags, unmap that memory. */
++-		u32 nr_frags = skb_shinfo(iter_skb)->nr_frags;
++-
++-		if (nr_frags == 0)
++-			continue;
++-
++-		for (int i = 0; i < nr_frags; i++) {
++-			skb_frag_t *frag = &skb_shinfo(iter_skb)->frags[i];
++-
++-			/* DMA mapping was not done for zero size segments. */
++-			if (unlikely(skb_frag_size(frag) == 0))
++-				continue;
++-
++-			dma_unmap_page(dev, virt_to_phys(frag),
++-				       PAGE_SIZE, DMA_TO_DEVICE);
++-			cnt_sg_frag_list += 1;
++-			if (cnt_sg_frag_list == num_sg_frag_list)
++-				return;
++-		}
++-	}
++-}
++-
++-static u32 edma_tx_skb_sg_fill_desc(struct edma_txdesc_ring *txdesc_ring,
+++static int edma_tx_skb_sg_fill_desc(struct edma_txdesc_ring *txdesc_ring,
++ 				    struct edma_txdesc_pri **txdesc,
++ 				    struct sk_buff *skb, u32 *hw_next_to_use,
++-				    struct edma_port_tx_stats *stats)
+++				    struct edma_port_tx_stats *stats,
+++				    u32 *num_descs)
++ {
++ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
++-	u32 start_hw_next_to_use = 0, invalid_frag = 0;
++ 	struct edma_txdesc_pri *txd = *txdesc;
++ 	struct device *dev = ppe_dev->dev;
++ 	struct sk_buff *iter_skb = NULL;
++-	u32 buf_len = 0, num_descs = 0;
++-	u32 num_sg_frag_list = 0;
+++	u32 buf_len = 0;
+++	int ret;
++ 
++ 	/* Head skb processed already. */
++-	num_descs++;
+++	*num_descs = 1;
++ 
++ 	/* Process skb with nr_frags. */
++ 	if (unlikely(skb_shinfo(skb)->nr_frags)) {
++-		num_descs += edma_tx_skb_nr_frags(txdesc_ring, &txd, skb,
++-						  hw_next_to_use, &invalid_frag);
++-		if (unlikely(!num_descs)) {
+++		ret = edma_tx_skb_nr_frags(txdesc_ring, &txd, skb,
+++					   hw_next_to_use, num_descs);
+++		if (unlikely(ret)) {
++ 			dev_dbg(dev, "No descriptor available for ring %d\n", txdesc_ring->id);
++-			edma_tx_dma_unmap_frags(skb, invalid_frag);
++ 			*txdesc = NULL;
++-			return num_descs;
+++			return ret;
++ 		}
++ 
++ 		u64_stats_update_begin(&stats->syncp);
++@@ -547,21 +524,9 @@ static u32 edma_tx_skb_sg_fill_desc(struct edma_txdesc_ring *txdesc_ring,
++ 
++ 	/* Process skb if it has frag_list */
++ 	if (unlikely(skb_has_frag_list(skb))) {
++-		struct edma_txdesc_pri *start_desc = NULL;
++-		u32 start_idx = 0, end_idx = 0;
++-
++-		/* Hold onto the index mapped to txd.
++-		 * This will be the index previous to that of current *hw_next_to_use.
++-		 */
++-		start_idx = (((*hw_next_to_use) + EDMA_TX_RING_SIZE_MASK)
++-			     & EDMA_TX_RING_SIZE_MASK);
++-		start_desc = txd;
++-		start_hw_next_to_use = *hw_next_to_use;
++-
++ 		/* Walk through all fraglist skbs. */
++ 		skb_walk_frags(skb, iter_skb) {
++ 			dma_addr_t buff_addr;
++-			u32 num_nr_frag = 0;
++ 
++ 			/* This case could happen during the packet decapsulation.
++ 			 * All header content might be removed.
++@@ -586,27 +551,25 @@ static u32 edma_tx_skb_sg_fill_desc(struct edma_txdesc_ring *txdesc_ring,
++ 			EDMA_TXDESC_BUFFER_ADDR_SET(txd, buff_addr);
++ 			EDMA_TXDESC_DATA_LEN_SET(txd, buf_len);
++ 			EDMA_TXDESC_POOL_ID_SET(txd, 0);
+++			edma_tx_buffer_set(txdesc_ring, txd, buff_addr,
+++					   buf_len, false);
++ 
++ 			*hw_next_to_use = (*hw_next_to_use + 1) & EDMA_TX_RING_SIZE_MASK;
++-			num_descs += 1;
++-			num_sg_frag_list += 1;
+++			(*num_descs)++;
++ 
++ 			/* skb fraglist skb can have nr_frags. */
++ skip_primary:
++ 			if (unlikely(skb_shinfo(iter_skb)->nr_frags)) {
++-				num_nr_frag = edma_tx_skb_nr_frags(txdesc_ring, &txd,
++-								   iter_skb, hw_next_to_use,
++-								   &invalid_frag);
++-				if (unlikely(!num_nr_frag)) {
+++				ret = edma_tx_skb_nr_frags(txdesc_ring, &txd,
+++							   iter_skb, hw_next_to_use,
+++							   num_descs);
+++				if (unlikely(ret)) {
++ 					dev_dbg(dev, "No descriptor available for ring %d\n",
++-						txdesc_ring->id);
++-					edma_tx_dma_unmap_frags(iter_skb, invalid_frag);
++-					goto dma_err;
+++							txdesc_ring->id);
+++					*txdesc = NULL;
+++					return ret;
++ 				}
++ 
++-				num_descs += num_nr_frag;
++-				num_sg_frag_list += num_nr_frag;
++-
++ 				/* Update fraglist with nr_frag stats. */
++ 				u64_stats_update_begin(&stats->syncp);
++ 				stats->tx_fraglist_with_nr_frags_pkts++;
++@@ -616,36 +579,22 @@ skip_primary:
++ 
++ 		EDMA_TXDESC_ENDIAN_SET(txd);
++ 
++-		/* This will be the index previous to
++-		 * that of current *hw_next_to_use.
++-		 */
++-		end_idx = (((*hw_next_to_use) + EDMA_TX_RING_SIZE_MASK) &
++-			   EDMA_TX_RING_SIZE_MASK);
++-
++ 		/* Update frag_list stats. */
++ 		u64_stats_update_begin(&stats->syncp);
++ 		stats->tx_fraglist_pkts++;
++ 		u64_stats_update_end(&stats->syncp);
++ 	}
++ 
++-	dev_dbg(dev, "skb:%pK num_descs_filled: %u, nr_frags %u, frag_list fragments %u\n",
++-		skb, num_descs, skb_shinfo(skb)->nr_frags, num_sg_frag_list);
+++	dev_dbg(dev, "skb:%pK num_descs_filled: %u, nr_frags %u\n",
+++		skb, *num_descs, skb_shinfo(skb)->nr_frags);
++ 
++ 	*txdesc = txd;
++ 
++-	return num_descs;
+++	return 0;
++ 
++ dma_err:
++-	if (!num_sg_frag_list)
++-		goto reset_state;
++-
++-	edma_tx_handle_dma_err(skb, num_sg_frag_list);
++-
++-reset_state:
++-	*hw_next_to_use = start_hw_next_to_use;
++ 	*txdesc = NULL;
++-
++-	return 0;
+++	return -ENOMEM;
++ }
++ 
++ static u32 edma_tx_avail_desc(struct edma_txdesc_ring *txdesc_ring,
++@@ -689,12 +638,13 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
++ 	struct ppe_port *port = port_priv->ppe_port;
++ 	struct regmap *regmap = ppe_dev->regmap;
++ 	struct edma_txdesc_pri *txdesc = NULL;
++-	struct device *dev = ppe_dev->dev;
++ 	int port_id = port->port_id;
++ 	u32 hw_next_to_use = 0;
+++	u32 start_idx;
++ 	u32 reg;
++ 
++ 	hw_next_to_use = txdesc_ring->prod_idx;
+++	start_idx = hw_next_to_use;
++ 
++ 	if (unlikely(!(txdesc_ring->avail_desc)))  {
++ 		txdesc_ring->avail_desc = edma_tx_avail_desc(txdesc_ring,
++@@ -773,13 +723,13 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
++ 			return EDMA_TX_FAIL_NO_DESC;
++ 		}
++ 
++-		num_desc_filled = edma_tx_skb_sg_fill_desc(txdesc_ring,
++-							   &txdesc, skb, &hw_next_to_use, stats);
++-		if (unlikely(!txdesc)) {
+++		if (unlikely(edma_tx_skb_sg_fill_desc(txdesc_ring, &txdesc, skb,
+++						      &hw_next_to_use, stats,
+++						      &num_desc_filled))) {
++ 			netdev_dbg(netdev, "No descriptor available for ring %d\n",
++-				   txdesc_ring->id);
++-			dma_unmap_single(dev, virt_to_phys(skb->data),
++-					 skb_headlen(skb), DMA_TO_DEVICE);
+++					   txdesc_ring->id);
+++			edma_tx_unmap_range(txdesc_ring, start_idx,
+++					    hw_next_to_use);
++ 			u64_stats_update_begin(&txdesc_stats->syncp);
++ 			++txdesc_stats->no_desc_avail;
++ 			u64_stats_update_end(&txdesc_stats->syncp);
++@@ -787,10 +737,10 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
++ 		}
++ 	}
++ 
++-	/* Set the skb pointer to the descriptor's opaque field/s
++-	 * on the last descriptor of the packet/SG packet.
+++	/* The last descriptor owns the skb until all of the packet's DMA
+++	 * descriptors have completed.
++ 	 */
++-	EDMA_TXDESC_OPAQUE_SET(txdesc, skb);
+++	((struct edma_tx_buffer *)EDMA_TXDESC_OPAQUE_GET(txdesc))->skb = skb;
++ 
++ 	/* Update producer index. */
++ 	txdesc_ring->prod_idx = hw_next_to_use & EDMA_TXDESC_PROD_IDX_MASK;
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_tx.h b/drivers/net/ethernet/qualcomm/ppe/edma_tx.h
++index a71c641..e090df4 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_tx.h
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_tx.h
++@@ -238,6 +238,22 @@ struct edma_txcmpl_desc {
++ 	u32 word3;
++ };
++ 
+++/**
+++ * struct edma_tx_buffer - software state for one Tx descriptor
+++ * @dma: DMA address returned by the mapping API
+++ * @skb: packet freed when its final descriptor completes
+++ * @len: mapped buffer length
+++ * @mapped: whether @dma is currently mapped
+++ * @page: whether the buffer was mapped with skb_frag_dma_map()
+++ */
+++struct edma_tx_buffer {
+++	dma_addr_t dma;
+++	struct sk_buff *skb;
+++	u32 len;
+++	bool mapped;
+++	bool page;
+++};
+++
++ /**
++  * struct edma_txdesc_ring - EDMA Tx descriptor ring
++  * @prod_idx: Producer index
++@@ -246,6 +262,7 @@ struct edma_txcmpl_desc {
++  * @pdesc: Primary descriptor ring virtual address
++  * @pdma: Primary descriptor ring physical address
++  * @sdesc: Secondary descriptor ring virtual address
+++ * @buf: Software DMA state for each primary descriptor
++  * @tx_desc_stats: Tx descriptor ring statistics
++  * @sdma: Secondary descriptor ring physical address
++  * @count: Number of descriptors
++@@ -258,6 +275,7 @@ struct edma_txdesc_ring {
++ 	struct edma_txdesc_pri *pdesc;
++ 	dma_addr_t pdma;
++ 	struct edma_txdesc_sec *sdesc;
+++	struct edma_tx_buffer *buf;
++ 	struct edma_txdesc_stats txdesc_stats;
++ 	dma_addr_t sdma;
++ 	u32 count;
++@@ -296,6 +314,7 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
++ 				      struct sk_buff *skb,
++ 			       struct edma_txdesc_ring *txdesc_ring,
++ 			       struct edma_port_tx_stats *stats);
+++void edma_tx_ring_buffers_cleanup(struct edma_txdesc_ring *txdesc_ring);
++ u32 edma_tx_complete(u32 work_to_do,
++ 		     struct edma_txcmpl_ring *txcmpl_ring);
++ irqreturn_t edma_tx_handle_irq(int irq, void *ctx);
+diff --git a/target/linux/qualcommbe/patches-6.18/0532-net-ethernet-qualcomm-ppe-harden-EDMA-lifecycle.patch b/target/linux/qualcommbe/patches-6.18/0532-net-ethernet-qualcomm-ppe-harden-EDMA-lifecycle.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..992606a0dedb1d762c3c47091f7df4d2fa58fa8d
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/0532-net-ethernet-qualcomm-ppe-harden-EDMA-lifecycle.patch
+@@ -0,0 +1,628 @@
++From: JiaY-shi <shi05275@163.com>
++Subject: [PATCH] net: ethernet: qualcomm: ppe: harden EDMA lifecycle
++
++Several EDMA error and teardown paths operate on resources which were
++never acquired or have already been released.
++
++The ring allocation rollback loops use unsigned indices with conditions
++which can never become false after underflow.  IRQ registration failures
++similarly free every configured IRQ rather than only those successfully
++requested, while IRQ lookup returns an error through an array after
++freeing that array.  The port teardown path deletes NAPI and frees
++per-CPU statistics before unregister_netdev() has stopped all users.
++
++Track the exact IRQ resources acquired, preserve lookup errors before
++freeing their storage, and unwind rings with bounded reverse loops.
++Stop a netdevice before deleting its NAPI instance and freeing its
++statistics.  Also disable the correct per-port TX rings, balance EDMA
++clock enables with device-managed actions, validate the EDMA child node,
++and route hardware/setup failures through complete cleanup paths.
++
++Signed-off-by: JiaY-shi <shi05275@163.com>
++---
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma.c b/drivers/net/ethernet/qualcomm/ppe/edma.c
++index 8c655d2..e57811b 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma.c
++@@ -12,7 +12,6 @@
++ #include <linux/module.h>
++ #include <linux/netdevice.h>
++ #include <linux/of_irq.h>
++-#include <linux/platform_device.h>
++ #include <linux/printk.h>
++ #include <linux/regmap.h>
++ #include <linux/reset.h>
++@@ -86,6 +85,11 @@ static const char * const clock_name[EDMA_CLK_MAX] = {
++ 	[EDMA_APB_CLK] = "apb",
++ };
++ 
+++static void edma_clock_disable_unprepare(void *data)
+++{
+++	clk_disable_unprepare(data);
+++}
+++
++ /* Rx Fill ring info for IPQ5332. */
++ static struct edma_ring_info ipq5332_rxfill_ring_info = {
++ 	.max_rings = 8,
++@@ -172,6 +176,8 @@ static int edma_clock_set_and_enable(struct device *dev,
++ 	int ret;
++ 
++ 	edma_np = of_get_child_by_name(dev->of_node, EDMA_NODE_NAME);
+++	if (!edma_np)
+++		return -ENODEV;
++ 
++ 	clk = devm_get_clk_from_child(dev, edma_np, id);
++ 	if (IS_ERR(clk)) {
++@@ -194,6 +200,12 @@ static int edma_clock_set_and_enable(struct device *dev,
++ 		return ret;
++ 	}
++ 
+++	ret = devm_add_action_or_reset(dev, edma_clock_disable_unprepare, clk);
+++	if (ret) {
+++		of_node_put(edma_np);
+++		return ret;
+++	}
+++
++ 	of_node_put(edma_np);
++ 	dev_dbg(dev, "set %lu rate for %s\n", rate, id);
++ 
++@@ -407,21 +419,24 @@ static int edma_irq_register(void)
++ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
++ 	struct edma_ring_info *rx = hw_info->rx;
++ 	struct device *dev = ppe_dev->dev;
+++	u32 tx_names = 0, tx_irqs = 0;
+++	u32 rx_names = 0, rx_irqs = 0;
++ 	int ret;
++ 	u32 i;
++ 
++ 	/* Request IRQ for TXCMPL rings. */
++-	edma_txcmpl_irq_name = kzalloc((sizeof(char *) * txcmpl->num_rings), GFP_KERNEL);
+++	edma_txcmpl_irq_name = kcalloc(txcmpl->num_rings,
+++				       sizeof(*edma_txcmpl_irq_name), GFP_KERNEL);
++ 	if (!edma_txcmpl_irq_name)
++ 		return -ENOMEM;
++ 
++ 	for (i = 0; i < txcmpl->num_rings; i++) {
++-		edma_txcmpl_irq_name[i] = kzalloc((sizeof(char *) * EDMA_IRQ_NAME_SIZE),
++-						  GFP_KERNEL);
+++		edma_txcmpl_irq_name[i] = kzalloc(EDMA_IRQ_NAME_SIZE, GFP_KERNEL);
++ 		if (!edma_txcmpl_irq_name[i]) {
++ 			ret = -ENOMEM;
++-			goto txcmpl_ring_irq_name_alloc_fail;
+++			goto err;
++ 		}
+++		tx_names++;
++ 
++ 		snprintf(edma_txcmpl_irq_name[i], EDMA_IRQ_NAME_SIZE, "txcmpl_%d",
++ 			 txcmpl->ring_start + i);
++@@ -435,8 +450,9 @@ static int edma_irq_register(void)
++ 		if (ret) {
++ 			pr_err("TXCMPL ring IRQ:%d request %d failed\n",
++ 			       edma_ctx->intr_info.intr_txcmpl[i], i);
++-			goto txcmpl_ring_intr_req_fail;
+++			goto err;
++ 		}
+++		tx_irqs++;
++ 
++ 		/* Each Tx completion ring serves the Tx descriptor ring of one
++ 		 * core (see edma_cfg_tx_fill_per_port_tx_map()), so steer its
++@@ -453,22 +469,22 @@ static int edma_irq_register(void)
++ 	}
++ 
++ 	/* Request IRQ for RXDESC rings. */
++-	edma_rxdesc_irq_name = kzalloc((sizeof(char *) * rx->num_rings),
++-				       GFP_KERNEL);
+++	edma_rxdesc_irq_name = kcalloc(rx->num_rings,
+++				       sizeof(*edma_rxdesc_irq_name), GFP_KERNEL);
++ 	if (!edma_rxdesc_irq_name) {
++ 		ret = -ENOMEM;
++-		goto rxdesc_irq_name_alloc_fail;
+++		goto err;
++ 	}
++ 
++ 	for (i = 0; i < rx->num_rings; i++) {
++-		edma_rxdesc_irq_name[i] = kzalloc((sizeof(char *) * EDMA_IRQ_NAME_SIZE),
++-						  GFP_KERNEL);
+++		edma_rxdesc_irq_name[i] = kzalloc(EDMA_IRQ_NAME_SIZE, GFP_KERNEL);
++ 		if (!edma_rxdesc_irq_name[i]) {
++ 			ret = -ENOMEM;
++-			goto rxdesc_ring_irq_name_alloc_fail;
+++			goto err;
++ 		}
+++		rx_names++;
++ 
++-		snprintf(edma_rxdesc_irq_name[i], 20, "rxdesc_%d",
+++		snprintf(edma_rxdesc_irq_name[i], EDMA_IRQ_NAME_SIZE, "rxdesc_%d",
++ 			 rx->ring_start + i);
++ 
++ 		irq_set_status_flags(edma_ctx->intr_info.intr_rx[i], IRQ_DISABLE_UNLAZY);
++@@ -480,8 +496,9 @@ static int edma_irq_register(void)
++ 		if (ret) {
++ 			pr_err("RXDESC ring IRQ:%d request failed\n",
++ 			       edma_ctx->intr_info.intr_rx[i]);
++-			goto rx_desc_ring_intr_req_fail;
+++			goto err;
++ 		}
+++		rx_irqs++;
++ 
++ 		/* Each Rx desc ring serves the PPE queues of one core (see
++ 		 * edma_cfg_rx_rps_hash_map()), so steer its interrupt to that
++@@ -503,36 +520,41 @@ static int edma_irq_register(void)
++ 	if (ret) {
++ 		pr_err("MISC IRQ:%d request failed\n",
++ 		       edma_ctx->intr_info.intr_misc);
++-		goto misc_intr_req_fail;
+++		goto err;
++ 	}
++ 
++ 	return 0;
++ 
++-misc_intr_req_fail:
++-	/* Free IRQ for RXDESC rings */
++-	for (i = 0; i < rx->num_rings; i++) {
++-		synchronize_irq(edma_ctx->intr_info.intr_rx[i]);
++-		irq_update_affinity_hint(edma_ctx->intr_info.intr_rx[i], NULL);
++-		free_irq(edma_ctx->intr_info.intr_rx[i],
++-			 (void *)&edma_ctx->rx_rings[i]);
+++err:
+++	while (rx_irqs) {
+++		rx_irqs--;
+++		irq_update_affinity_hint(edma_ctx->intr_info.intr_rx[rx_irqs], NULL);
+++		free_irq(edma_ctx->intr_info.intr_rx[rx_irqs],
+++			 (void *)&edma_ctx->rx_rings[rx_irqs]);
+++	}
+++	while (rx_names) {
+++		rx_names--;
+++		irq_clear_status_flags(edma_ctx->intr_info.intr_rx[rx_names],
+++				       IRQ_DISABLE_UNLAZY);
+++		kfree(edma_rxdesc_irq_name[rx_names]);
++ 	}
++-rx_desc_ring_intr_req_fail:
++-	for (i = 0; i < rx->num_rings; i++)
++-		kfree(edma_rxdesc_irq_name[i]);
++-rxdesc_ring_irq_name_alloc_fail:
++ 	kfree(edma_rxdesc_irq_name);
++-rxdesc_irq_name_alloc_fail:
++-	for (i = 0; i < txcmpl->num_rings; i++) {
++-		synchronize_irq(edma_ctx->intr_info.intr_txcmpl[i]);
++-		irq_update_affinity_hint(edma_ctx->intr_info.intr_txcmpl[i], NULL);
++-		free_irq(edma_ctx->intr_info.intr_txcmpl[i],
++-			 (void *)&edma_ctx->txcmpl_rings[i]);
+++	edma_rxdesc_irq_name = NULL;
+++
+++	while (tx_irqs) {
+++		tx_irqs--;
+++		irq_update_affinity_hint(edma_ctx->intr_info.intr_txcmpl[tx_irqs], NULL);
+++		free_irq(edma_ctx->intr_info.intr_txcmpl[tx_irqs],
+++			 (void *)&edma_ctx->txcmpl_rings[tx_irqs]);
+++	}
+++	while (tx_names) {
+++		tx_names--;
+++		irq_clear_status_flags(edma_ctx->intr_info.intr_txcmpl[tx_names],
+++				       IRQ_DISABLE_UNLAZY);
+++		kfree(edma_txcmpl_irq_name[tx_names]);
++ 	}
++-txcmpl_ring_intr_req_fail:
++-	for (i = 0; i < txcmpl->num_rings; i++)
++-		kfree(edma_txcmpl_irq_name[i]);
++-txcmpl_ring_irq_name_alloc_fail:
++ 	kfree(edma_txcmpl_irq_name);
+++	edma_txcmpl_irq_name = NULL;
++ 
++ 	return ret;
++ }
++@@ -545,17 +567,20 @@ static int edma_irq_configure(void)
++ 	struct edma_ring_info *rx = hw_info->rx;
++ 	char edma_irq_name[EDMA_IRQ_NAME_SIZE];
++ 	struct device *dev = ppe_dev->dev;
++-	struct platform_device *pdev;
++ 	struct device_node *edma_np;
+++	int ret;
++ 	u32 i;
++ 
++-	pdev = to_platform_device(dev);
++ 	edma_np = of_get_child_by_name(dev->of_node, EDMA_NODE_NAME);
++-	edma_ctx->intr_info.intr_txcmpl = kzalloc((sizeof(*edma_ctx->intr_info.intr_txcmpl) *
++-						  txcmpl->num_rings), GFP_KERNEL);
+++	if (!edma_np)
+++		return -ENODEV;
+++
+++	edma_ctx->intr_info.intr_txcmpl = kcalloc(txcmpl->num_rings,
+++						  sizeof(*edma_ctx->intr_info.intr_txcmpl),
+++						  GFP_KERNEL);
++ 	if (!edma_ctx->intr_info.intr_txcmpl) {
++-		of_node_put(edma_np);
++-		return -ENOMEM;
+++		ret = -ENOMEM;
+++		goto err_node_put;
++ 	}
++ 
++ 	/* Get TXCMPL rings IRQ numbers. */
++@@ -564,23 +589,22 @@ static int edma_irq_configure(void)
++ 			 txcmpl->ring_start + i);
++ 		edma_ctx->intr_info.intr_txcmpl[i] = of_irq_get_byname(edma_np, edma_irq_name);
++ 		if (edma_ctx->intr_info.intr_txcmpl[i] < 0) {
+++			ret = edma_ctx->intr_info.intr_txcmpl[i];
++ 			dev_err(dev, "%s: txcmpl_info.intr[%u] irq get failed\n",
++ 				edma_np->name, i);
++-			of_node_put(edma_np);
++-			kfree(edma_ctx->intr_info.intr_txcmpl);
++-			return edma_ctx->intr_info.intr_txcmpl[i];
+++			goto err_txcmpl;
++ 		}
++ 
++ 		dev_dbg(dev, "%s: intr_info.intr_txcmpl[%u] = %u\n",
++ 			edma_np->name, i, edma_ctx->intr_info.intr_txcmpl[i]);
++ 	}
++ 
++-	edma_ctx->intr_info.intr_rx = kzalloc((sizeof(*edma_ctx->intr_info.intr_rx) *
++-					      rx->num_rings), GFP_KERNEL);
+++	edma_ctx->intr_info.intr_rx = kcalloc(rx->num_rings,
+++					      sizeof(*edma_ctx->intr_info.intr_rx),
+++					      GFP_KERNEL);
++ 	if (!edma_ctx->intr_info.intr_rx) {
++-		of_node_put(edma_np);
++-		kfree(edma_ctx->intr_info.intr_txcmpl);
++-		return -ENOMEM;
+++		ret = -ENOMEM;
+++		goto err_txcmpl;
++ 	}
++ 
++ 	/* Get RXDESC rings IRQ numbers. */
++@@ -589,12 +613,10 @@ static int edma_irq_configure(void)
++ 			 rx->ring_start + i);
++ 		edma_ctx->intr_info.intr_rx[i] = of_irq_get_byname(edma_np, edma_irq_name);
++ 		if (edma_ctx->intr_info.intr_rx[i] < 0) {
+++			ret = edma_ctx->intr_info.intr_rx[i];
++ 			dev_err(dev, "%s: rx_queue_map_info.intr[%u] irq get failed\n",
++ 				edma_np->name, i);
++-			of_node_put(edma_np);
++-			kfree(edma_ctx->intr_info.intr_rx);
++-			kfree(edma_ctx->intr_info.intr_txcmpl);
++-			return edma_ctx->intr_info.intr_rx[i];
+++			goto err_rx;
++ 		}
++ 
++ 		dev_dbg(dev, "%s: intr_info.intr_rx[%u] = %u\n",
++@@ -604,19 +626,27 @@ static int edma_irq_configure(void)
++ 	/* Get misc IRQ number. */
++ 	edma_ctx->intr_info.intr_misc = of_irq_get_byname(edma_np, "misc");
++ 	if (edma_ctx->intr_info.intr_misc < 0) {
+++		ret = edma_ctx->intr_info.intr_misc;
++ 		dev_err(dev, "%s: misc_intr irq get failed\n", edma_np->name);
++-		of_node_put(edma_np);
++-		kfree(edma_ctx->intr_info.intr_rx);
++-		kfree(edma_ctx->intr_info.intr_txcmpl);
++-		return edma_ctx->intr_info.intr_misc;
+++		goto err_rx;
++ 	}
++ 
++-	of_node_put(edma_np);
++-
++ 	dev_dbg(dev, "%s: misc IRQ:%u\n", edma_np->name,
++ 		edma_ctx->intr_info.intr_misc);
+++	of_node_put(edma_np);
++ 
++ 	return 0;
+++
+++err_rx:
+++	kfree(edma_ctx->intr_info.intr_rx);
+++	edma_ctx->intr_info.intr_rx = NULL;
+++err_txcmpl:
+++	kfree(edma_ctx->intr_info.intr_txcmpl);
+++	edma_ctx->intr_info.intr_txcmpl = NULL;
+++err_node_put:
+++	of_node_put(edma_np);
+++
+++	return ret;
++ }
++ 
++ static int edma_alloc_rings(void)
++@@ -645,27 +675,36 @@ static int edma_hw_reset(void)
++ 	struct device *dev = ppe_dev->dev;
++ 	struct reset_control *edma_hw_rst;
++ 	struct device_node *edma_np;
+++	int ret;
++ 
++ 	edma_np = of_get_child_by_name(dev->of_node, EDMA_NODE_NAME);
+++	if (!edma_np)
+++		return -ENODEV;
+++
++ 	edma_hw_rst = of_reset_control_array_get_exclusive(edma_np);
++ 	if (IS_ERR(edma_hw_rst)) {
++ 		of_node_put(edma_np);
++ 		return PTR_ERR(edma_hw_rst);
++ 	}
++ 
++-	/* 100ms delay is required by hardware to reset EDMA. */
++-	reset_control_assert(edma_hw_rst);
+++	/* A 100 us delay is required by hardware to reset EDMA. */
+++	ret = reset_control_assert(edma_hw_rst);
+++	if (ret)
+++		goto reset_put;
++ 	fsleep(100);
++ 
++-	reset_control_deassert(edma_hw_rst);
+++	ret = reset_control_deassert(edma_hw_rst);
+++	if (ret)
+++		goto reset_put;
++ 	fsleep(100);
++ 
++-	reset_control_put(edma_hw_rst);
++ 	dev_dbg(dev, "EDMA HW reset\n");
++ 
+++reset_put:
+++	reset_control_put(edma_hw_rst);
++ 	of_node_put(edma_np);
++ 
++-	return 0;
+++	return ret;
++ }
++ 
++ static int edma_hw_configure(void)
++@@ -752,13 +791,13 @@ static int edma_hw_configure(void)
++ 	reg = EDMA_BASE_OFFSET + EDMA_REG_DMAR_CTRL_ADDR;
++ 	ret = regmap_write(regmap, reg, data);
++ 	if (ret)
++-		return ret;
+++		goto edma_cfg_rx_rings_failed;
++ 
++ 	data = EDMA_TX_TIMEOUT_THRESH_VAL;
++ 	reg = EDMA_BASE_OFFSET + EDMA_REG_TX_TIMEOUT_THRESH_ADDR;
++ 	ret = regmap_write(regmap, reg, data);
++ 	if (ret)
++-		return ret;
+++		goto edma_cfg_rx_rings_failed;
++ 
++ 	/* Set Miscellaneous error interrupt mask. */
++ 	data = EDMA_MISC_AXI_RD_ERR_MASK |
++@@ -782,7 +821,7 @@ static int edma_hw_configure(void)
++ 	reg = EDMA_BASE_OFFSET + EDMA_REG_PORT_CTRL_ADDR;
++ 	ret = regmap_write(regmap, reg, data);
++ 	if (ret)
++-		return ret;
+++		goto configure_ucast_prio_map_tbl_failed;
++ 
++ 	ret = (int)edma_configure_ucast_prio_map_tbl();
++ 	if (ret) {
++@@ -804,8 +843,8 @@ static int edma_hw_configure(void)
++ 
++ edma_cfg_rx_rps_hash_map_failed:
++ configure_ucast_prio_map_tbl_failed:
++-	edma_cfg_rx_napi_delete();
++ 	edma_cfg_rx_rings_disable();
+++	edma_cfg_rx_napi_delete();
++ edma_cfg_rx_rings_failed:
++ 	edma_cfg_tx_rings_cleanup();
++ 	edma_cfg_rx_rings_cleanup();
++@@ -817,6 +856,21 @@ dummy_dev_alloc_failed:
++ 	return ret;
++ }
++ 
+++static void edma_hw_cleanup(void)
+++{
+++	edma_cfg_rx_disable_interrupts();
+++	edma_disable_misc_interrupt();
+++	edma_cfg_rx_rings_disable();
+++	edma_cfg_rx_napi_delete();
+++	edma_cfg_rx_rings_cleanup();
+++	edma_cfg_tx_rings_cleanup();
+++
+++	free_netdev(edma_ctx->dummy_dev);
+++	edma_ctx->dummy_dev = NULL;
+++	kfree(edma_ctx->netdev_arr);
+++	edma_ctx->netdev_arr = NULL;
+++}
+++
++ /**
++  * edma_destroy - EDMA Destroy.
++  * @ppe_dev: PPE device
++@@ -848,9 +902,12 @@ void edma_destroy(struct ppe_device *ppe_dev)
++ 
++ 		free_irq(edma_ctx->intr_info.intr_txcmpl[i],
++ 			 (void *)&edma_ctx->txcmpl_rings[i]);
+++		irq_clear_status_flags(edma_ctx->intr_info.intr_txcmpl[i],
+++				       IRQ_DISABLE_UNLAZY);
++ 		kfree(edma_txcmpl_irq_name[i]);
++ 	}
++ 	kfree(edma_txcmpl_irq_name);
+++	edma_txcmpl_irq_name = NULL;
++ 
++ 	/* Free IRQ for Rx DESC rings */
++ 	for (i = 0; i < rx->num_rings; i++) {
++@@ -858,24 +915,23 @@ void edma_destroy(struct ppe_device *ppe_dev)
++ 		irq_update_affinity_hint(edma_ctx->intr_info.intr_rx[i], NULL);
++ 		free_irq(edma_ctx->intr_info.intr_rx[i],
++ 			 (void *)&edma_ctx->rx_rings[i]);
+++		irq_clear_status_flags(edma_ctx->intr_info.intr_rx[i],
+++				       IRQ_DISABLE_UNLAZY);
++ 		kfree(edma_rxdesc_irq_name[i]);
++ 	}
++ 	kfree(edma_rxdesc_irq_name);
+++	edma_rxdesc_irq_name = NULL;
++ 
++ 	/* Free Misc IRQ */
++ 	synchronize_irq(edma_ctx->intr_info.intr_misc);
++ 	free_irq(edma_ctx->intr_info.intr_misc, (void *)(ppe_dev->dev));
++ 
++ 	kfree(edma_ctx->intr_info.intr_rx);
+++	edma_ctx->intr_info.intr_rx = NULL;
++ 	kfree(edma_ctx->intr_info.intr_txcmpl);
+++	edma_ctx->intr_info.intr_txcmpl = NULL;
++ 
++-	edma_cfg_rx_napi_delete();
++-	edma_cfg_rx_rings_disable();
++-	edma_cfg_rx_rings_cleanup();
++-	edma_cfg_tx_rings_cleanup();
++-
++-	free_netdev(edma_ctx->dummy_dev);
++-	kfree(edma_ctx->netdev_arr);
+++	edma_hw_cleanup();
++ }
++ 
++ /* EDMA Rx RPS core sysctl table */
++@@ -934,27 +990,29 @@ int edma_setup(struct ppe_device *ppe_dev)
++ 	ret = edma_clock_configure();
++ 	if (ret) {
++ 		dev_err(dev, "Error in configuring the EDMA clocks\n");
++-		return ret;
+++		goto unregister_sysctl;
++ 	}
++ 
++ 	ret = edma_hw_configure();
++ 	if (ret) {
++ 		dev_err(dev, "Error in edma configuration\n");
++-		return ret;
+++		goto unregister_sysctl;
++ 	}
++ 
++ 	ret = edma_irq_configure();
++ 	if (ret) {
++ 		dev_err(dev, "Error in irq initialization\n");
++-		return ret;
+++		goto cleanup_hw;
++ 	}
++ 
++ 	ret = edma_irq_register();
++ 	if (ret) {
++ 		dev_err(dev, "Error in irq registration\n");
++ 		kfree(edma_ctx->intr_info.intr_rx);
+++		edma_ctx->intr_info.intr_rx = NULL;
++ 		kfree(edma_ctx->intr_info.intr_txcmpl);
++-		return ret;
+++		edma_ctx->intr_info.intr_txcmpl = NULL;
+++		goto cleanup_hw;
++ 	}
++ 
++ 	edma_cfg_rx_enable_interrupts();
++@@ -963,4 +1021,12 @@ int edma_setup(struct ppe_device *ppe_dev)
++ 	dev_info(dev, "EDMA configuration successful\n");
++ 
++ 	return 0;
+++
+++cleanup_hw:
+++	edma_hw_cleanup();
+++unregister_sysctl:
+++	unregister_sysctl_table(edma_ctx->rx_rps_ctl_table_hdr);
+++	edma_ctx->rx_rps_ctl_table_hdr = NULL;
+++
+++	return ret;
++ }
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
++index b15cd45..a53ec07 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
++@@ -612,8 +612,10 @@ static int edma_cfg_rx_rings_setup(void)
++ 		if (ret) {
++ 			pr_err("Error in setting up %d rxfill ring. ret: %d",
++ 			       rxfill_ring->ring_id, ret);
++-			while (--ring_idx >= 0)
+++			while (ring_idx) {
+++				ring_idx--;
++ 				edma_cfg_rx_fill_ring_cleanup(&edma_ctx->rxfill_rings[ring_idx]);
+++			}
++ 
++ 			return -ENOMEM;
++ 		}
++@@ -631,8 +633,10 @@ static int edma_cfg_rx_rings_setup(void)
++ 
++ 		if (queue_id > EDMA_CPU_PORT_QUEUE_MAX(EDMA_RX_QUEUE_START)) {
++ 			pr_err("Invalid queue_id: %d\n", queue_id);
++-			while (--ring_idx >= 0)
+++			while (ring_idx) {
+++				ring_idx--;
++ 				edma_cfg_rx_desc_ring_cleanup(&edma_ctx->rx_rings[ring_idx]);
+++			}
++ 
++ 			goto rxdesc_mem_alloc_fail;
++ 		}
++@@ -650,8 +654,10 @@ static int edma_cfg_rx_rings_setup(void)
++ 		if (ret) {
++ 			pr_err("Error in setting up %d rxdesc ring. ret: %d",
++ 			       rxdesc_ring->ring_id, ret);
++-			while (--ring_idx >= 0)
+++			while (ring_idx) {
+++				ring_idx--;
++ 				edma_cfg_rx_desc_ring_cleanup(&edma_ctx->rx_rings[ring_idx]);
+++			}
++ 
++ 			goto rxdesc_mem_alloc_fail;
++ 		}
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
++index 7dddf0f..4a2da45 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
++@@ -267,7 +267,6 @@ void edma_cfg_tx_rings_disable(u32 port_id)
++ 		txdesc_ring = &edma_ctx->tx_rings[ring_idx];
++ 		u32 data;
++ 
++-		txdesc_ring = &edma_ctx->tx_rings[i];
++ 		reg = EDMA_BASE_OFFSET + EDMA_REG_TXDESC_CTRL(txdesc_ring->id);
++ 		regmap_read(regmap, reg, &data);
++ 		data &= ~EDMA_TXDESC_TX_ENABLE;
++@@ -395,8 +394,10 @@ static int edma_cfg_tx_rings_setup(void)
++ 		if (ret) {
++ 			pr_err("Error in setting up %d txdesc ring. ret: %d",
++ 			       txdesc_ring->id, ret);
++-			while (i-- >= 0)
+++			while (i) {
+++				i--;
++ 				edma_cfg_tx_desc_ring_cleanup(&edma_ctx->tx_rings[i]);
+++			}
++ 
++ 			return -ENOMEM;
++ 		}
++@@ -415,8 +416,10 @@ static int edma_cfg_tx_rings_setup(void)
++ 		if (ret != 0) {
++ 			pr_err("Error in setting up %d Tx cmpl ring. ret: %d",
++ 			       txcmpl_ring->id, ret);
++-			while (i-- >= 0)
+++			while (i) {
+++				i--;
++ 				edma_cfg_txcmpl_ring_cleanup(&edma_ctx->txcmpl_rings[i]);
+++			}
++ 
++ 			goto txcmpl_mem_alloc_fail;
++ 		}
++@@ -599,7 +602,7 @@ void edma_cfg_tx_napi_disable(u32 port_id)
++ 	struct edma_txcmpl_ring *txcmpl_ring;
++ 	u32 i, ring_idx;
++ 
++-	/* Disabling Tx napi for a interface with each queue. */
+++	/* Delete Tx NAPI after the interface has stopped it. */
++ 	for_each_possible_cpu(i) {
++ 		ring_idx = ((port_id - 1) * num_possible_cpus()) + i;
++ 		txcmpl_ring = &edma_ctx->txcmpl_rings[ring_idx];
++@@ -628,7 +631,6 @@ void edma_cfg_tx_napi_delete(u32 port_id)
++ 		if (!txcmpl_ring->napi_added)
++ 			continue;
++ 
++-		napi_disable(&txcmpl_ring->napi);
++ 		netif_napi_del(&txcmpl_ring->napi);
++ 		txcmpl_ring->napi_added = false;
++ 	}
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_port.c b/drivers/net/ethernet/qualcomm/ppe/edma_port.c
++index 0de540a..9675a48 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_port.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_port.c
++@@ -76,8 +76,8 @@ static void edma_port_deconfigure(struct net_device *netdev)
++ 	struct ppe_port *port = port_priv->ppe_port;
++ 	int port_id = port->port_id;
++ 
++-	edma_cfg_tx_napi_delete(port_id);
++ 	edma_cfg_tx_rings_disable(port_id);
+++	edma_cfg_tx_napi_delete(port_id);
++ }
++ 
++ static u16 __maybe_unused edma_port_select_queue(__maybe_unused struct net_device *netdev,
++@@ -333,9 +333,9 @@ void edma_port_destroy(struct ppe_port *port)
++ 	int port_id = port->port_id;
++ 	struct net_device *netdev = edma_ctx->netdev_arr[port_id - 1];
++ 
+++	unregister_netdev(netdev);
++ 	edma_port_deconfigure(netdev);
++ 	edma_port_stats_free(netdev);
++-	unregister_netdev(netdev);
++ 	free_netdev(netdev);
++ 	ppe_port_phylink_destroy(port);
++ 	edma_ctx->netdev_arr[port_id - 1] = NULL;
+diff --git a/target/linux/qualcommbe/patches-6.18/0533-net-ethernet-qualcomm-ppe-validate-RX-descriptors.patch b/target/linux/qualcommbe/patches-6.18/0533-net-ethernet-qualcomm-ppe-validate-RX-descriptors.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..962a19a4ccda3628e3b7ceefb3cdf57e1676aca5
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/0533-net-ethernet-qualcomm-ppe-validate-RX-descriptors.patch
+@@ -0,0 +1,247 @@
++From: JiaY-shi <shi05275@163.com>
++Subject: [PATCH] net: ethernet: qualcomm: ppe: validate RX descriptors
++
++The EDMA receive path trusts the packet length and scatter continuation
++bits supplied in completion descriptors.  It passes an unchecked length
++to skb_put() or skb_add_rx_frag(), and page mode appends fragments
++without enforcing MAX_SKB_FRAGS.  A malformed descriptor can therefore
++write beyond skb storage or the fragment array and corrupt unrelated
++kernel memory.
++
++Validate each segment against the DMA buffer before touching the skb.
++Abort an in-progress scatter frame on malformed input and discard its
++remaining descriptors through the final segment, so a continuation
++cannot be mistaken for a new packet.  Reject missing opaque skb
++references and overlong page-fragment chains, with counters for all
++three cases.
++
++Build the first page-mode scatter fragment through skb_add_rx_frag() as
++well.  This records the actual segment length and preserves correct skb
++truesize accounting instead of leaving the allocation-time PAGE_SIZE
++fragment length in place.
++
++Signed-off-by: JiaY-shi <shi05275@163.com>
++---
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_debugfs.c b/drivers/net/ethernet/qualcomm/ppe/edma_debugfs.c
++index baaa328..c1edcf3 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_debugfs.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_debugfs.c
++@@ -89,6 +89,9 @@ static int edma_debugfs_rx_rings_stats_show(struct seq_file *m,
++ 			rxdesc_stats[i].src_port_inval = stats->src_port_inval;
++ 			rxdesc_stats[i].src_port_inval_type = stats->src_port_inval_type;
++ 			rxdesc_stats[i].src_port_inval_netdev = stats->src_port_inval_netdev;
+++			rxdesc_stats[i].invalid_buffer = stats->invalid_buffer;
+++			rxdesc_stats[i].invalid_data_len = stats->invalid_data_len;
+++			rxdesc_stats[i].scatter_frag_overflow = stats->scatter_frag_overflow;
++ 		} while (u64_stats_fetch_retry(&stats->syncp, start));
++ 	}
++ 
++@@ -104,6 +107,13 @@ static int edma_debugfs_rx_rings_stats_show(struct seq_file *m,
++ 		seq_printf(m, "\t\t rxdesc[%d]:src_port_inval_netdev = %llu\n",
++ 			   i + rx->ring_start,
++ 			   rxdesc_stats[i].src_port_inval_netdev);
+++		seq_printf(m, "\t\t rxdesc[%d]:invalid_buffer = %llu\n",
+++			   i + rx->ring_start, rxdesc_stats[i].invalid_buffer);
+++		seq_printf(m, "\t\t rxdesc[%d]:invalid_data_len = %llu\n",
+++			   i + rx->ring_start, rxdesc_stats[i].invalid_data_len);
+++		seq_printf(m, "\t\t rxdesc[%d]:scatter_frag_overflow = %llu\n",
+++			   i + rx->ring_start,
+++			   rxdesc_stats[i].scatter_frag_overflow);
++ 		seq_puts(m, "\n");
++ 	}
++ 
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_rx.c b/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
++index c36605a..9a14054 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.c
++@@ -149,6 +149,17 @@ static inline uint8_t edma_rx_checksum_verify(struct edma_rxdesc_pri *rxdesc_pri
++ 	return skb->ip_summed;
++ }
++ 
+++static void edma_rx_scatter_abort(struct edma_rxdesc_ring *rxdesc_ring,
+++				  struct sk_buff *skb, bool more)
+++{
+++	dev_kfree_skb_any(rxdesc_ring->head);
+++	dev_kfree_skb_any(skb);
+++	rxdesc_ring->head = NULL;
+++	rxdesc_ring->last = NULL;
+++	rxdesc_ring->pdesc_head = NULL;
+++	rxdesc_ring->scatter_drop = more;
+++}
+++
++ static void edma_rx_process_last_segment(struct edma_rxdesc_ring *rxdesc_ring,
++ 					 struct edma_rxdesc_pri *rxdesc_pri)
++ {
++@@ -175,7 +186,9 @@ static void edma_rx_process_last_segment(struct edma_rxdesc_ring *rxdesc_ring,
++ 	rx_stats = this_cpu_ptr(pcpu_stats->rx_stats);
++ 
++ 	if (unlikely(page_mode)) {
++-		if (unlikely(!pskb_may_pull(skb_head, ETH_HLEN))) {
+++		if (unlikely(!pskb_may_pull(skb_head,
+++					    EDMA_RXDESC_DATA_OFFSET_GET(rxdesc_ring->pdesc_head) +
+++					    ETH_HLEN))) {
++ 			/* Discard the SKB that we have been building,
++ 			 * in addition to the SKB linked to current descriptor.
++ 			 */
++@@ -276,7 +289,8 @@ static void edma_rx_handle_nr_frags(struct edma_rxdesc_ring *rxdesc_ring,
++ 				    struct edma_rxdesc_pri *rxdesc_pri,
++ 				    struct sk_buff *skb)
++ {
++-	skb_frag_t *frag = NULL;
+++	struct edma_rxdesc_stats *stats = &rxdesc_ring->rxdesc_stats;
+++	skb_frag_t *frag = &skb_shinfo(skb)->frags[0];
++ 	u32 pkt_length;
++ 
++ 	pkt_length = EDMA_RXDESC_PACKET_LEN_GET(rxdesc_pri);
++@@ -284,9 +298,8 @@ static void edma_rx_handle_nr_frags(struct edma_rxdesc_ring *rxdesc_ring,
++ 		 edma_ctx, skb, pkt_length);
++ 
++ 	if (!(rxdesc_ring->head)) {
++-		skb->len = pkt_length;
++-		skb->data_len = pkt_length;
++-		skb->truesize = SKB_TRUESIZE(PAGE_SIZE);
+++		skb_add_rx_frag(skb, 0, skb_frag_page(frag), 0, pkt_length,
+++				PAGE_SIZE);
++ 		rxdesc_ring->head = skb;
++ 		rxdesc_ring->last = NULL;
++ 		rxdesc_ring->pdesc_head = rxdesc_pri;
++@@ -294,7 +307,19 @@ static void edma_rx_handle_nr_frags(struct edma_rxdesc_ring *rxdesc_ring,
++ 		return;
++ 	}
++ 
++-	frag = &skb_shinfo(skb)->frags[0];
+++	if (unlikely(skb_shinfo(rxdesc_ring->head)->nr_frags >= MAX_SKB_FRAGS)) {
+++		if (net_ratelimit())
+++			pr_warn("Rx scatter frame exceeds %u fragments on ring %u\n",
+++				MAX_SKB_FRAGS, rxdesc_ring->ring_id);
+++
+++		u64_stats_update_begin(&stats->syncp);
+++		++stats->scatter_frag_overflow;
+++		u64_stats_update_end(&stats->syncp);
+++
+++		edma_rx_scatter_abort(rxdesc_ring, skb,
+++				      EDMA_RXDESC_MORE_BIT_GET(rxdesc_pri));
+++		return;
+++	}
++ 
++ 	/* Append current frag at correct index as nr_frag of parent. */
++ 	skb_add_rx_frag(rxdesc_ring->head, skb_shinfo(rxdesc_ring->head)->nr_frags,
++@@ -482,6 +507,10 @@ static int edma_rx_reap(struct edma_rxdesc_ring *rxdesc_ring, int budget)
++ 		struct sk_buff *skb;
++ 		dma_addr_t dma_addr;
++ 		u32 dma_map_size;
+++		u32 pkt_length;
+++		u32 data_offset;
+++		u32 buffer_len;
+++		bool more, skip = false;
++ 
++ 		skb = next_skb;
++ 		rxdesc_pri = next_rxdesc_pri;
++@@ -493,7 +522,52 @@ static int edma_rx_reap(struct edma_rxdesc_ring *rxdesc_ring, int budget)
++ 		else
++ 			dma_unmap_page(dev, dma_addr, PAGE_SIZE, DMA_FROM_DEVICE);
++ 
+++		more = EDMA_RXDESC_MORE_BIT_GET(rxdesc_pri);
+++		if (unlikely(!skb)) {
+++			if (net_ratelimit())
+++				pr_warn("Missing Rx skb on ring %u at index %u\n",
+++					rxdesc_ring->ring_id, cons_idx);
+++
+++			u64_stats_update_begin(&rxdesc_stats->syncp);
+++			++rxdesc_stats->invalid_buffer;
+++			u64_stats_update_end(&rxdesc_stats->syncp);
+++
+++			edma_rx_scatter_abort(rxdesc_ring, NULL, more);
+++			skip = true;
+++			goto advance_rx_desc;
+++		}
+++
+++		if (unlikely(rxdesc_ring->scatter_drop)) {
+++			dev_kfree_skb_any(skb);
+++			if (!more)
+++				rxdesc_ring->scatter_drop = false;
+++			skip = true;
+++			goto advance_rx_desc;
+++		}
+++
+++		pkt_length = EDMA_RXDESC_PACKET_LEN_GET(rxdesc_pri);
+++		data_offset = EDMA_RXDESC_DATA_OFFSET_GET(rxdesc_pri);
+++		buffer_len = page_mode ? PAGE_SIZE : dma_map_size;
+++		if (unlikely(!pkt_length || pkt_length > buffer_len ||
+++			     (!rxdesc_ring->head &&
+++			      (data_offset > pkt_length ||
+++			       pkt_length - data_offset < ETH_HLEN)))) {
+++			if (net_ratelimit())
+++				pr_warn("Invalid Rx length %u offset %u buffer %u on ring %u\n",
+++					pkt_length, data_offset, buffer_len,
+++					rxdesc_ring->ring_id);
+++
+++			u64_stats_update_begin(&rxdesc_stats->syncp);
+++			++rxdesc_stats->invalid_data_len;
+++			u64_stats_update_end(&rxdesc_stats->syncp);
+++
+++			edma_rx_scatter_abort(rxdesc_ring, skb, more);
+++			skip = true;
+++			goto advance_rx_desc;
+++		}
+++
++ 		/* Update consumer index. */
+++advance_rx_desc:
++ 		cons_idx = (cons_idx + 1) & EDMA_RX_RING_SIZE_MASK;
++ 
++ 		/* Get the next Rx descriptor and its skb. The skb must advance
++@@ -503,12 +577,14 @@ static int edma_rx_reap(struct edma_rxdesc_ring *rxdesc_ring, int budget)
++ 		 */
++ 		next_rxdesc_pri = EDMA_RXDESC_PRI_DESC(rxdesc_ring, cons_idx);
++ 		next_skb = (struct sk_buff *)EDMA_RXDESC_OPAQUE_GET(next_rxdesc_pri);
+++		if (unlikely(skip))
+++			goto next_rx_desc;
++ 
++ 		/* Handle linear packets or initial segments first. */
++ 		if (likely(!(rxdesc_ring->head))) {
++ 			ndev = edma_rx_get_src_dev(rxdesc_stats, rxdesc_pri, skb);
++ 			if (unlikely(!ndev)) {
++-				dev_kfree_skb_any(skb);
+++				edma_rx_scatter_abort(rxdesc_ring, skb, more);
++ 				goto next_rx_desc;
++ 			}
++ 
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_rx.h b/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
++index 181a064..906ab0b 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_rx.h
++@@ -144,12 +144,18 @@
++  * @src_port_inval: Invalid source port number
++  * @src_port_inval_type: Source type is not PORT ID
++  * @src_port_inval_netdev: Invalid net device for the source port
+++ * @invalid_buffer: Descriptor without an skb reference
+++ * @invalid_data_len: Descriptor lengths outside the mapped buffer
+++ * @scatter_frag_overflow: Scatter frames exceeding MAX_SKB_FRAGS
++  * @syncp: Synchronization pointer
++  */
++ struct edma_rxdesc_stats {
++ 	u64 src_port_inval;
++ 	u64 src_port_inval_type;
++ 	u64 src_port_inval_netdev;
+++	u64 invalid_buffer;
+++	u64 invalid_data_len;
+++	u64 scatter_frag_overflow;
++ 	struct u64_stats_sync syncp;
++ };
++ 
++@@ -264,6 +270,7 @@ struct edma_rxfill_ring {
++  * @sdma: Secondary descriptor ring physical address
++  * @head: Head of the skb list in case of scatter-gather frame
++  * @last: Last skb of the skb list in case of scatter-gather frame
+++ * @scatter_drop: Drop descriptors until the current scatter frame ends
++  */
++ struct edma_rxdesc_ring {
++ 	struct napi_struct napi;
++@@ -281,6 +288,7 @@ struct edma_rxdesc_ring {
++ 	dma_addr_t sdma;
++ 	struct sk_buff *head;
++ 	struct sk_buff *last;
+++	bool scatter_drop;
++ };
++ 
++ extern int edma_rx_napi_budget;
+diff --git a/target/linux/qualcommbe/patches-6.18/0534-net-ethernet-qualcomm-ppe-use-standard-NAPI-weights.patch b/target/linux/qualcommbe/patches-6.18/0534-net-ethernet-qualcomm-ppe-use-standard-NAPI-weights.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2f5ffc99b1b554f50a359b61e95aa34178fd2fc
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/0534-net-ethernet-qualcomm-ppe-use-standard-NAPI-weights.patch
+@@ -0,0 +1,152 @@
++From: JiaY-shi <shi05275@163.com>
++Date: Tue, 22 Sep 2026 12:00:00 +0800
++Subject: [PATCH] net: ethernet: qualcomm: ppe: use standard NAPI weights
++
++netif_napi_add_weight() warns when a driver registers a NAPI instance with
++a weight larger than NAPI_POLL_WEIGHT.  EDMA currently uses 128 for IPQ5332
++Rx and 512 for Tx, causing a warning during every boot.
++
++Limit the configurable budgets to the standard weight, keep IPQ9574's
++smaller Rx platform default, and pass the validated module parameter to
++the NAPI registration instead of silently ignoring it.
++
++Signed-off-by: JiaY-shi <shi05275@163.com>
++---
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma.c b/drivers/net/ethernet/qualcomm/ppe/edma.c
++index e57811b..abcf3d8 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma.c
++@@ -40,11 +40,11 @@ MODULE_PARM_DESC(rx_buff_size, "Rx Buffer size for Jumbo MRU value (default:0)")
++ 
++ int edma_rx_napi_budget = EDMA_RX_NAPI_WORK_DEF;
++ module_param(edma_rx_napi_budget, int, 0444);
++-MODULE_PARM_DESC(edma_rx_napi_budget, "Rx NAPI budget (default:128, min:16, max:512)");
+++MODULE_PARM_DESC(edma_rx_napi_budget, "Rx NAPI budget (default:64, min:16, max:64)");
++ 
++ int edma_tx_napi_budget = EDMA_TX_NAPI_WORK_DEF;
++ module_param(edma_tx_napi_budget, int, 0444);
++-MODULE_PARM_DESC(edma_tx_napi_budget, "Tx NAPI budget (default:512 for ipq95xx, min:16, max:512)");
+++MODULE_PARM_DESC(edma_tx_napi_budget, "Tx NAPI budget (default:64, min:16, max:64)");
++ 
++ int edma_rx_mitigation_pkt_cnt = EDMA_RX_MITIGATION_PKT_CNT_DEF;
++ module_param(edma_rx_mitigation_pkt_cnt, int, 0444);
++@@ -153,8 +153,8 @@ static struct edma_hw_info ipq5332_hw_info = {
++ 	.tx = &ipq5332_tx_ring_info,
++ 	.txcmpl = &ipq5332_txcmpl_ring_info,
++ 	.max_ports = 2,
++-	.napi_budget_rx = 128,
++-	.napi_budget_tx = 512,
+++	.napi_budget_rx = 64,
+++	.napi_budget_tx = 64,
++ };
++ 
++ /* HW info for IPQ9574. */
++@@ -165,7 +165,7 @@ static struct edma_hw_info ipq9574_hw_info = {
++ 	.txcmpl = &ipq9574_txcmpl_ring_info,
++ 	.max_ports = 6,
++ 	.napi_budget_rx = 32,
++-	.napi_budget_tx = 512,
+++	.napi_budget_tx = 64,
++ };
++ 
++ static int edma_clock_set_and_enable(struct device *dev,
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
++index a53ec07..710984b 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.c
++@@ -977,6 +977,7 @@ void edma_cfg_rx_napi_add(void)
++ 	struct edma_hw_info *hw_info = edma_ctx->hw_info;
++ 	struct edma_ring_info *rx = hw_info->rx;
++ 	u32 i;
+++	u32 budget;
++ 
++ 	if (edma_rx_napi_budget < EDMA_RX_NAPI_WORK_MIN ||
++ 	    edma_rx_napi_budget > EDMA_RX_NAPI_WORK_MAX) {
++@@ -984,16 +985,17 @@ void edma_cfg_rx_napi_add(void)
++ 		       edma_rx_napi_budget, hw_info->napi_budget_rx);
++ 		edma_rx_napi_budget = hw_info->napi_budget_rx;
++ 	}
+++	budget = min_t(u32, edma_rx_napi_budget, hw_info->napi_budget_rx);
++ 
++ 	for (i = 0; i < rx->num_rings; i++) {
++ 		struct edma_rxdesc_ring *rxdesc_ring = &edma_ctx->rx_rings[i];
++ 
++ 		netif_napi_add_weight(edma_ctx->dummy_dev, &rxdesc_ring->napi,
++-				      edma_rx_napi_poll, hw_info->napi_budget_rx);
+++				      edma_rx_napi_poll, budget);
++ 		rxdesc_ring->napi_added = true;
++ 	}
++ 
++-	netdev_dbg(edma_ctx->dummy_dev, "Rx NAPI budget: %d\n", edma_rx_napi_budget);
+++	netdev_dbg(edma_ctx->dummy_dev, "Rx NAPI budget: %u\n", budget);
++ }
++ 
++ /**
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.h b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.h
++index 1b35f46..c3a9ed6 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.h
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_rx.h
++@@ -6,13 +6,13 @@
++ #define __EDMA_CFG_RX__
++ 
++ /* Rx default NAPI budget */
++-#define EDMA_RX_NAPI_WORK_DEF		128
+++#define EDMA_RX_NAPI_WORK_DEF		64
++ 
++ /* RX minimum NAPI budget */
++ #define EDMA_RX_NAPI_WORK_MIN		16
++ 
++ /* Rx maximum NAPI budget */
++-#define EDMA_RX_NAPI_WORK_MAX		512
+++#define EDMA_RX_NAPI_WORK_MAX		64
++ 
++ /* SKB payload size used in page mode */
++ #define EDMA_RX_PAGE_MODE_SKB_SIZE	256
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
++index 4a2da45..2fadefb 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
++@@ -648,6 +648,7 @@ void edma_cfg_tx_napi_add(struct net_device *netdev, u32 port_id)
++ 	struct edma_hw_info *hw_info = edma_ctx->hw_info;
++ 	struct edma_txcmpl_ring *txcmpl_ring;
++ 	u32 i, ring_idx;
+++	u32 budget;
++ 
++ 	if (edma_tx_napi_budget < EDMA_TX_NAPI_WORK_MIN ||
++ 	    edma_tx_napi_budget > EDMA_TX_NAPI_WORK_MAX) {
++@@ -655,16 +656,17 @@ void edma_cfg_tx_napi_add(struct net_device *netdev, u32 port_id)
++ 		       edma_tx_napi_budget, hw_info->napi_budget_tx);
++ 		edma_tx_napi_budget = hw_info->napi_budget_tx;
++ 	}
+++	budget = min_t(u32, edma_tx_napi_budget, hw_info->napi_budget_tx);
++ 
++ 	/* Adding tx napi for a interface with each queue. */
++ 	for_each_possible_cpu(i) {
++ 		ring_idx = ((port_id - 1) * num_possible_cpus()) + i;
++ 		txcmpl_ring = &edma_ctx->txcmpl_rings[ring_idx];
++ 		netif_napi_add_weight(netdev, &txcmpl_ring->napi,
++-				      edma_tx_napi_poll, hw_info->napi_budget_tx);
+++				      edma_tx_napi_poll, budget);
++ 		txcmpl_ring->napi_added = true;
++ 		netdev_dbg(netdev, "Napi added for Tx cmpl ring: %u\n", txcmpl_ring->id);
++ 	}
++ 
++-	netdev_dbg(netdev, "Tx NAPI budget: %d\n", edma_tx_napi_budget);
+++	netdev_dbg(netdev, "Tx NAPI budget: %u\n", budget);
++ }
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.h b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.h
++index 5702518..cbdc628 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.h
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.h
++@@ -5,9 +5,9 @@
++ #ifndef __EDMA_CFG_TX__
++ #define __EDMA_CFG_TX__
++ 
++-#define EDMA_TX_NAPI_WORK_DEF	512
+++#define EDMA_TX_NAPI_WORK_DEF	64
++ #define EDMA_TX_NAPI_WORK_MIN	16
++-#define EDMA_TX_NAPI_WORK_MAX	512
+++#define EDMA_TX_NAPI_WORK_MAX	64
++ 
++ /* Tx mitigation timer's default value. */
++ #define EDMA_TX_MITIGATION_TIMER_DEF	250
+diff --git a/target/linux/qualcommbe/patches-6.18/0535-net-ethernet-qualcomm-ppe-reclaim-TX-descriptors-on.patch b/target/linux/qualcommbe/patches-6.18/0535-net-ethernet-qualcomm-ppe-reclaim-TX-descriptors-on.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..2cfebc0c131c5638f0224d1136f4db2deac6675d
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/0535-net-ethernet-qualcomm-ppe-reclaim-TX-descriptors-on.patch
+@@ -0,0 +1,368 @@
++From: JiaY-shi <shi05275@163.com>
++Subject: [PATCH] net: ethernet: qualcomm: ppe: reclaim TX descriptors on
++ completion
++
++The hardware TX descriptor consumer advances when EDMA has fetched a
++descriptor, before software has reaped its completion.  Using that index
++as the descriptor availability boundary allows a busy ring to wrap and
++reuse software DMA state that is still owned by an outstanding completion.
++The old completion can then unmap and free the new packet, followed by a
++stream of invalid completions.
++
++Reserve descriptors from a software counter and return them only after
++their completions have unmapped the DMA buffers.  Publish the free slot
++after all of its software state is cleared, and refuse to overwrite a busy
++slot even if the accounting invariant is violated.
++
++Signed-off-by: JiaY-shi <shi05275@163.com>
++---
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
++index 2fadefb..b48379d 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_cfg_tx.c
++@@ -79,6 +79,7 @@ static int edma_cfg_tx_desc_ring_setup(struct edma_txdesc_ring *txdesc_ring)
++ {
++ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
++ 	struct device *dev = ppe_dev->dev;
+++	u32 i;
++ 
++ 	txdesc_ring->pdesc = dma_alloc_coherent(dev, sizeof(struct edma_txdesc_pri)
++ 						* txdesc_ring->count,
++@@ -119,6 +120,10 @@ static int edma_cfg_tx_desc_ring_setup(struct edma_txdesc_ring *txdesc_ring)
++ 		return -ENOMEM;
++ 	}
++ 
+++	for (i = 0; i < txdesc_ring->count; i++)
+++		txdesc_ring->buf[i].ring = txdesc_ring;
+++	atomic_set(&txdesc_ring->avail_desc, txdesc_ring->count - 1);
+++
++ 	return 0;
++ }
++ 
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_tx.c b/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
++index 3279265..b6df015 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_tx.c
++@@ -99,23 +99,27 @@ static void edma_tx_buffer_unmap(struct edma_tx_buffer *buf)
++ 
++ 	buf->dma = 0;
++ 	buf->len = 0;
++-	buf->mapped = false;
++ 	buf->page = false;
+++	WRITE_ONCE(buf->mapped, false);
++ }
++ 
++-static void edma_tx_buffer_set(struct edma_txdesc_ring *txdesc_ring,
+++static bool edma_tx_buffer_set(struct edma_txdesc_ring *txdesc_ring,
++ 			       struct edma_txdesc_pri *txdesc,
++ 			       dma_addr_t dma, u32 len, bool page)
++ {
++ 	u32 index = txdesc - txdesc_ring->pdesc;
++ 	struct edma_tx_buffer *buf = &txdesc_ring->buf[index];
++ 
++-	WARN_ON_ONCE(buf->mapped || buf->skb);
+++	if (WARN_ON_ONCE(READ_ONCE(buf->mapped) || buf->skb))
+++		return false;
+++
++ 	buf->dma = dma;
++ 	buf->len = len;
++-	buf->mapped = true;
++ 	buf->page = page;
+++	WRITE_ONCE(buf->mapped, true);
++ 	EDMA_TXDESC_OPAQUE_SET(txdesc, buf);
+++
+++	return true;
++ }
++ 
++ static void edma_tx_unmap_range(struct edma_txdesc_ring *txdesc_ring,
++@@ -124,8 +128,8 @@ static void edma_tx_unmap_range(struct edma_txdesc_ring *txdesc_ring,
++ 	while (start != end) {
++ 		struct edma_tx_buffer *buf = &txdesc_ring->buf[start];
++ 
++-		edma_tx_buffer_unmap(buf);
++ 		buf->skb = NULL;
+++		edma_tx_buffer_unmap(buf);
++ 		start = (start + 1) & EDMA_TX_RING_SIZE_MASK;
++ 	}
++ }
++@@ -140,9 +144,11 @@ void edma_tx_ring_buffers_cleanup(struct edma_txdesc_ring *txdesc_ring)
++ 	for (i = 0; i < txdesc_ring->count; i++) {
++ 		struct edma_tx_buffer *buf = &txdesc_ring->buf[i];
++ 
++-		edma_tx_buffer_unmap(buf);
++-		dev_kfree_skb_any(buf->skb);
+++		struct sk_buff *skb = buf->skb;
+++
++ 		buf->skb = NULL;
+++		edma_tx_buffer_unmap(buf);
+++		dev_kfree_skb_any(skb);
++ 	}
++ }
++ 
++@@ -215,7 +221,7 @@ u32 edma_tx_complete(u32 work_to_do, struct edma_txcmpl_ring *txcmpl_ring)
++ 			u64_stats_update_end(&txcmpl_stats->syncp);
++ 		}
++ 
++-		if (unlikely(!buf || !buf->mapped)) {
+++		if (unlikely(!buf || !READ_ONCE(buf->mapped))) {
++ 			if (net_ratelimit())
++ 				dev_warn(dev, "Invalid cons_idx:%u prod_idx:%u word2:%x word3:%x\n",
++ 					 cons_idx, prod_idx, txcmpl->word2, txcmpl->word3);
++@@ -227,8 +233,10 @@ u32 edma_tx_complete(u32 work_to_do, struct edma_txcmpl_ring *txcmpl_ring)
++ 		}
++ 
++ 		skb = buf->skb;
++-		edma_tx_buffer_unmap(buf);
++ 		buf->skb = NULL;
+++		edma_tx_buffer_unmap(buf);
+++		/* The atomic update publishes the fully cleared buffer state. */
+++		atomic_inc(&buf->ring->avail_desc);
++ 
++ 		if (more) {
++ 			u64_stats_update_begin(&txcmpl_stats->syncp);
++@@ -397,7 +405,11 @@ static int edma_tx_skb_nr_frags(struct edma_txdesc_ring *txdesc_ring,
++ 		EDMA_TXDESC_BUFFER_ADDR_SET(txd, buff_addr);
++ 		EDMA_TXDESC_DATA_LEN_SET(txd, buf_len);
++ 		EDMA_TXDESC_POOL_ID_SET(txd, (i + 1));
++-		edma_tx_buffer_set(txdesc_ring, txd, buff_addr, buf_len, true);
+++		if (unlikely(!edma_tx_buffer_set(txdesc_ring, txd, buff_addr,
+++						 buf_len, true))) {
+++			dma_unmap_page(dev, buff_addr, buf_len, DMA_TO_DEVICE);
+++			return -EBUSY;
+++		}
++ 
++ 		*hw_next_to_use = ((*hw_next_to_use + 1) & EDMA_TX_RING_SIZE_MASK);
++ 		(*num_descs)++;
++@@ -485,7 +497,11 @@ static struct edma_txdesc_pri *edma_tx_skb_first_desc(struct edma_port_priv *por
++ 
++ 	/* Set packet length in the descriptor. */
++ 	EDMA_TXDESC_DATA_LEN_SET(txd, buf_len);
++-	edma_tx_buffer_set(txdesc_ring, txd, buff_addr, buf_len, false);
+++	if (unlikely(!edma_tx_buffer_set(txdesc_ring, txd, buff_addr,
+++					 buf_len, false))) {
+++		dma_unmap_single(dev, buff_addr, buf_len, DMA_TO_DEVICE);
+++		return NULL;
+++	}
++ 	*hw_next_to_use = (*hw_next_to_use + 1) & EDMA_TX_RING_SIZE_MASK;
++ 
++ 	return txd;
++@@ -551,8 +567,12 @@ static int edma_tx_skb_sg_fill_desc(struct edma_txdesc_ring *txdesc_ring,
++ 			EDMA_TXDESC_BUFFER_ADDR_SET(txd, buff_addr);
++ 			EDMA_TXDESC_DATA_LEN_SET(txd, buf_len);
++ 			EDMA_TXDESC_POOL_ID_SET(txd, 0);
++-			edma_tx_buffer_set(txdesc_ring, txd, buff_addr,
++-					   buf_len, false);
+++			if (unlikely(!edma_tx_buffer_set(txdesc_ring, txd,
+++							 buff_addr, buf_len,
+++							 false))) {
+++				dma_unmap_single(dev, buff_addr, buf_len, DMA_TO_DEVICE);
+++				goto dma_err;
+++			}
++ 
++ 			*hw_next_to_use = (*hw_next_to_use + 1) & EDMA_TX_RING_SIZE_MASK;
++ 			(*num_descs)++;
++@@ -597,22 +617,18 @@ dma_err:
++ 	return -ENOMEM;
++ }
++ 
++-static u32 edma_tx_avail_desc(struct edma_txdesc_ring *txdesc_ring,
++-			      u32 hw_next_to_use)
+++static bool edma_tx_reserve_descs(struct edma_txdesc_ring *txdesc_ring,
+++				  u32 count)
++ {
++-	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
++-	u32 data = 0, avail = 0, hw_next_to_clean = 0;
++-	struct regmap *regmap = ppe_dev->regmap;
++-	u32 reg;
+++	int avail = atomic_read(&txdesc_ring->avail_desc);
++ 
++-	reg = EDMA_BASE_OFFSET + EDMA_REG_TXDESC_CONS_IDX(txdesc_ring->id);
++-	regmap_read(regmap, reg, &data);
++-	hw_next_to_clean = data & EDMA_TXDESC_CONS_IDX_MASK;
++-
++-	avail = EDMA_DESC_AVAIL_COUNT(hw_next_to_clean - 1,
++-				      hw_next_to_use, EDMA_TX_RING_SIZE);
+++	do {
+++		if (avail < count)
+++			return false;
+++	} while (!atomic_try_cmpxchg(&txdesc_ring->avail_desc, &avail,
+++					    avail - count));
++ 
++-	return avail;
+++	return true;
++ }
++ 
++ /**
++@@ -633,7 +649,7 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
++ {
++ 	struct edma_txdesc_stats *txdesc_stats = &txdesc_ring->txdesc_stats;
++ 	struct edma_port_priv *port_priv = netdev_priv(netdev);
++-	u32 num_tx_desc_needed = 0, num_desc_filled = 0;
+++	u32 num_tx_desc_needed, num_desc_filled = 0;
++ 	struct ppe_device *ppe_dev = edma_ctx->ppe_dev;
++ 	struct ppe_port *port = port_priv->ppe_port;
++ 	struct regmap *regmap = ppe_dev->regmap;
++@@ -646,23 +662,41 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
++ 	hw_next_to_use = txdesc_ring->prod_idx;
++ 	start_idx = hw_next_to_use;
++ 
++-	if (unlikely(!(txdesc_ring->avail_desc)))  {
++-		txdesc_ring->avail_desc = edma_tx_avail_desc(txdesc_ring,
++-							     hw_next_to_use);
++-		if (unlikely(!txdesc_ring->avail_desc)) {
++-			netdev_dbg(netdev, "No available descriptors are present at %d ring\n",
++-				   txdesc_ring->id);
+++	/* Process head skb for linear skb.
+++	 * Process head skb + nr_frags + fraglist for non linear skb.
+++	 */
+++	if (likely(!skb_is_nonlinear(skb)))
+++		num_tx_desc_needed = 1;
+++	else {
+++		num_tx_desc_needed = edma_tx_num_descs_for_sg(skb);
++ 
+++		/* HW does not support TSO for packets with more than 32 segments. */
+++		if (unlikely(num_tx_desc_needed > EDMA_TX_TSO_SEG_MAX)) {
+++			netdev_dbg(netdev, "Number of segments %u more than %u for %d ring\n",
+++				   num_tx_desc_needed, EDMA_TX_TSO_SEG_MAX,
+++				   txdesc_ring->id);
++ 			u64_stats_update_begin(&txdesc_stats->syncp);
++-			++txdesc_stats->no_desc_avail;
+++			++txdesc_stats->tso_max_seg_exceed;
++ 			u64_stats_update_end(&txdesc_stats->syncp);
++-			return EDMA_TX_FAIL_NO_DESC;
+++			u64_stats_update_begin(&stats->syncp);
+++			stats->tx_tso_drop_pkts++;
+++			u64_stats_update_end(&stats->syncp);
+++			return EDMA_TX_FAIL;
++ 		}
++ 	}
++ 
++-	/* Process head skb for linear skb.
++-	 * Process head skb + nr_frags + fraglist for non linear skb.
++-	 */
+++	if (unlikely(!edma_tx_reserve_descs(txdesc_ring,
+++					   num_tx_desc_needed))) {
+++		netdev_dbg(netdev,
+++			   "Not enough available descriptors at ring %d: needed %u, available %d\n",
+++			   txdesc_ring->id, num_tx_desc_needed,
+++			   atomic_read(&txdesc_ring->avail_desc));
+++		u64_stats_update_begin(&txdesc_stats->syncp);
+++		++txdesc_stats->no_desc_avail;
+++		u64_stats_update_end(&txdesc_stats->syncp);
+++		return EDMA_TX_FAIL_NO_DESC;
+++	}
+++
++ 	if (likely(!skb_is_nonlinear(skb))) {
++ 		txdesc = edma_tx_skb_first_desc(port_priv, txdesc_ring, skb,
++ 						&hw_next_to_use, stats);
++@@ -672,46 +706,13 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
++ 			u64_stats_update_begin(&txdesc_stats->syncp);
++ 			++txdesc_stats->no_desc_avail;
++ 			u64_stats_update_end(&txdesc_stats->syncp);
+++			atomic_add(num_tx_desc_needed, &txdesc_ring->avail_desc);
++ 			return EDMA_TX_FAIL_NO_DESC;
++ 		}
++ 
++ 		EDMA_TXDESC_ENDIAN_SET(txdesc);
++ 		num_desc_filled++;
++ 	} else {
++-		num_tx_desc_needed = edma_tx_num_descs_for_sg(skb);
++-
++-		/* HW does not support TSO for packets with more than 32 segments.
++-		 * HW hangs up if it sees more than 32 segments. Kernel Perform GSO
++-		 * for such packets with netdev gso_max_segs set to 32.
++-		 */
++-		if (unlikely(num_tx_desc_needed > EDMA_TX_TSO_SEG_MAX)) {
++-			netdev_dbg(netdev, "Number of segments %u more than %u for %d ring\n",
++-				   num_tx_desc_needed, EDMA_TX_TSO_SEG_MAX, txdesc_ring->id);
++-			u64_stats_update_begin(&txdesc_stats->syncp);
++-			++txdesc_stats->tso_max_seg_exceed;
++-			u64_stats_update_end(&txdesc_stats->syncp);
++-
++-			u64_stats_update_begin(&stats->syncp);
++-			stats->tx_tso_drop_pkts++;
++-			u64_stats_update_end(&stats->syncp);
++-
++-			return EDMA_TX_FAIL;
++-		}
++-
++-		if (unlikely(num_tx_desc_needed > txdesc_ring->avail_desc)) {
++-			txdesc_ring->avail_desc = edma_tx_avail_desc(txdesc_ring,
++-								     hw_next_to_use);
++-			if (num_tx_desc_needed > txdesc_ring->avail_desc) {
++-				u64_stats_update_begin(&txdesc_stats->syncp);
++-				++txdesc_stats->no_desc_avail;
++-				u64_stats_update_end(&txdesc_stats->syncp);
++-				netdev_dbg(netdev, "Not enough available descriptors are present at %d ring for SG packet. Needed %d, currently available %d\n",
++-					   txdesc_ring->id, num_tx_desc_needed,
++-					   txdesc_ring->avail_desc);
++-				return EDMA_TX_FAIL_NO_DESC;
++-			}
++-		}
++-
++ 		txdesc = edma_tx_skb_first_desc(port_priv, txdesc_ring, skb,
++ 						&hw_next_to_use, stats);
++ 		if (unlikely(!txdesc)) {
++@@ -720,6 +721,7 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
++ 			u64_stats_update_begin(&txdesc_stats->syncp);
++ 			++txdesc_stats->no_desc_avail;
++ 			u64_stats_update_end(&txdesc_stats->syncp);
+++			atomic_add(num_tx_desc_needed, &txdesc_ring->avail_desc);
++ 			return EDMA_TX_FAIL_NO_DESC;
++ 		}
++ 
++@@ -733,10 +735,16 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
++ 			u64_stats_update_begin(&txdesc_stats->syncp);
++ 			++txdesc_stats->no_desc_avail;
++ 			u64_stats_update_end(&txdesc_stats->syncp);
+++			atomic_add(num_tx_desc_needed, &txdesc_ring->avail_desc);
++ 			return EDMA_TX_FAIL_NO_DESC;
++ 		}
++ 	}
++ 
+++	/* Zero-length fragments are counted conservatively but not mapped. */
+++	if (num_desc_filled < num_tx_desc_needed)
+++		atomic_add(num_tx_desc_needed - num_desc_filled,
+++			   &txdesc_ring->avail_desc);
+++
++ 	/* The last descriptor owns the skb until all of the packet's DMA
++ 	 * descriptors have completed.
++ 	 */
++@@ -744,7 +752,6 @@ enum edma_tx_status edma_tx_ring_xmit(struct net_device *netdev,
++ 
++ 	/* Update producer index. */
++ 	txdesc_ring->prod_idx = hw_next_to_use & EDMA_TXDESC_PROD_IDX_MASK;
++-	txdesc_ring->avail_desc -= num_desc_filled;
++ 
++ 	netdev_dbg(netdev, "%s: skb:%pK tx_ring:%u proto:0x%x skb->len:%d\n port:%u prod_idx:%u ip_summed:0x%x\n",
++ 		   netdev->name, skb, txdesc_ring->id, ntohs(skb->protocol),
++diff --git a/drivers/net/ethernet/qualcomm/ppe/edma_tx.h b/drivers/net/ethernet/qualcomm/ppe/edma_tx.h
++index e090df4..ff41ee0 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/edma_tx.h
+++++ b/drivers/net/ethernet/qualcomm/ppe/edma_tx.h
++@@ -238,6 +238,8 @@ struct edma_txcmpl_desc {
++ 	u32 word3;
++ };
++ 
+++struct edma_txdesc_ring;
+++
++ /**
++  * struct edma_tx_buffer - software state for one Tx descriptor
++  * @dma: DMA address returned by the mapping API
++@@ -247,6 +249,7 @@ struct edma_txcmpl_desc {
++  * @page: whether the buffer was mapped with skb_frag_dma_map()
++  */
++ struct edma_tx_buffer {
+++	struct edma_txdesc_ring *ring;
++ 	dma_addr_t dma;
++ 	struct sk_buff *skb;
++ 	u32 len;
++@@ -271,7 +274,7 @@ struct edma_tx_buffer {
++ struct edma_txdesc_ring {
++ 	u32 prod_idx;
++ 	u32 id;
++-	u32 avail_desc;
+++	atomic_t avail_desc;
++ 	struct edma_txdesc_pri *pdesc;
++ 	dma_addr_t pdma;
++ 	struct edma_txdesc_sec *sdesc;
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-21-phy-qcom-add-ipq5332-usb3-uniphy.patch b/target/linux/qualcommbe/patches-6.18/2000-21-phy-qcom-add-ipq5332-usb3-uniphy.patch
+deleted file mode 100644
+index 1f804ff6a25f9fcd6fa6ae84d9f88faf4259696a..0000000000000000000000000000000000000000
+--- a/target/linux/qualcommbe/patches-6.18/2000-21-phy-qcom-add-ipq5332-usb3-uniphy.patch
++++ /dev/null
+@@ -1,302 +0,0 @@
+-Subject: [PATCH] phy: qcom: add IPQ5332 USB3 22ULL UNIPHY
+-
+-Add the open-source Qualcomm 22ULL SuperSpeed USB UNIPHY driver used by
+-IPQ5332.  The PCIe0 combo PHY can then provide the USB3 PIPE clock and
+-PHY for the DWC3 controller while the TCSR mux selects the USB path.
+-
+----
+- drivers/phy/qualcomm/Kconfig                |  10 +
+- drivers/phy/qualcomm/Makefile               |   1 +
+- drivers/phy/qualcomm/phy-qcom-uniphy-usb.c  | 258 ++++++++++++++++++++
+- 3 files changed, 269 insertions(+)
+-
+---- a/drivers/phy/qualcomm/Kconfig
+-+++ b/drivers/phy/qualcomm/Kconfig
+-@@ -173,6 +173,16 @@ config PHY_QCOM_M31_EUSB
+- 	  up of the associated USB repeater that is paired with the eUSB2
+- 	  PHY.
+- 
+-+config PHY_QCOM_UNIPHY_USB
+-+	tristate "Qualcomm IPQ5332 USB SuperSpeed UNIPHY driver"
+-+	depends on USB && OF && (ARCH_QCOM || COMPILE_TEST)
+-+	depends on COMMON_CLK
+-+	select GENERIC_PHY
+-+	select MFD_SYSCON
+-+	help
+-+	  Enable the Qualcomm 22ULL SuperSpeed USB UNIPHY used by the
+-+	  IPQ5332 DWC3 controller.
+-+
+- config PHY_QCOM_USB_HS
+- 	tristate "Qualcomm USB HS PHY module"
+- 	depends on USB_ULPI_BUS
+---- a/drivers/phy/qualcomm/Makefile
+-+++ b/drivers/phy/qualcomm/Makefile
+-@@ -18,6 +18,7 @@
+- obj-$(CONFIG_PHY_QCOM_QUSB2)		+= phy-qcom-qusb2.o
+- obj-$(CONFIG_PHY_QCOM_EUSB2_REPEATER)	+= phy-qcom-eusb2-repeater.o
+- obj-$(CONFIG_PHY_QCOM_UNIPHY_PCIE_28LP)	+= phy-qcom-uniphy-pcie-28lp.o
+-+obj-$(CONFIG_PHY_QCOM_UNIPHY_USB)	+= phy-qcom-uniphy-usb.o
+- obj-$(CONFIG_PHY_QCOM_USB_HS) 		+= phy-qcom-usb-hs.o
+- obj-$(CONFIG_PHY_QCOM_USB_HSIC) 	+= phy-qcom-usb-hsic.o
+- obj-$(CONFIG_PHY_QCOM_USB_HS_28NM)	+= phy-qcom-usb-hs-28nm.o
+---- /dev/null
+-+++ b/drivers/phy/qualcomm/phy-qcom-uniphy-usb.c
+-@@ -0,0 +1,258 @@
+-+// SPDX-License-Identifier: GPL-2.0+
+-+/*
+-+ * Copyright (c) 2023, Qualcomm Innovation Center, Inc.
+-+ *
+-+ * Qualcomm IPQ5332 22ULL Super-Speed USB UNIPHY.
+-+ */
+-+
+-+#include <linux/clk.h>
+-+#include <linux/clk-provider.h>
+-+#include <linux/delay.h>
+-+#include <linux/err.h>
+-+#include <linux/io.h>
+-+#include <linux/kernel.h>
+-+#include <linux/mfd/syscon.h>
+-+#include <linux/module.h>
+-+#include <linux/of.h>
+-+#include <linux/of_device.h>
+-+#include <linux/phy/phy.h>
+-+#include <linux/platform_device.h>
+-+#include <linux/regmap.h>
+-+#include <linux/regulator/consumer.h>
+-+#include <linux/reset.h>
+-+
+-+#define PCIE_USB_COMBO_PHY_CFG_MISC1			0x214
+-+#define PCIE_USB_COMBO_PHY_CFG_RX_AFE_2			0x7c4
+-+#define PCIE_USB_COMBO_PHY_CFG_RX_DLF_DEMUX_2		0x7e8
+-+
+-+#define TCSR_USB_MUX_SEL					BIT(0)
+-+
+-+struct phy_init_tbl {
+-+	unsigned int offset;
+-+	unsigned int val;
+-+};
+-+
+-+#define PHY_INIT_CFG(o, v)		\
+-+	{				\
+-+		.offset = (o),		\
+-+		.val = (v),		\
+-+	}
+-+
+-+struct uniphy_cfg {
+-+	const struct phy_init_tbl *init_seq;
+-+	int num_init_seq;
+-+};
+-+
+-+struct uniphy_usb {
+-+	struct device *dev;
+-+	const struct uniphy_cfg *cfg;
+-+	struct phy *phy;
+-+	void __iomem *base;
+-+	struct clk_bulk_data *clks;
+-+	unsigned int num_clks;
+-+	struct reset_control *reset;
+-+	struct regulator *vreg;
+-+	struct clk_fixed_rate pipe_clk_fixed;
+-+	struct regmap *tcsr;
+-+	unsigned int usb_mux_offset;
+-+};
+-+
+-+static const struct phy_init_tbl ipq5332_usb_uniphy_init_tbl[] = {
+-+	PHY_INIT_CFG(PCIE_USB_COMBO_PHY_CFG_RX_AFE_2, 0x1076),
+-+	PHY_INIT_CFG(PCIE_USB_COMBO_PHY_CFG_RX_DLF_DEMUX_2, 0x3142),
+-+	PHY_INIT_CFG(PCIE_USB_COMBO_PHY_CFG_MISC1, 0x3),
+-+};
+-+
+-+static const struct uniphy_cfg ipq5332_usb_uniphy_cfg = {
+-+	.init_seq = ipq5332_usb_uniphy_init_tbl,
+-+	.num_init_seq = ARRAY_SIZE(ipq5332_usb_uniphy_init_tbl),
+-+};
+-+
+-+static int uniphy_usb_mux_enable(struct uniphy_usb *uniphy, bool enable)
+-+{
+-+	if (!uniphy->tcsr)
+-+		return -EINVAL;
+-+
+-+	return regmap_update_bits(uniphy->tcsr, uniphy->usb_mux_offset,
+-+				  TCSR_USB_MUX_SEL,
+-+				  enable ? TCSR_USB_MUX_SEL : 0);
+-+}
+-+
+-+static int uniphy_usb_init(struct phy *phy)
+-+{
+-+	struct uniphy_usb *uniphy = phy_get_drvdata(phy);
+-+	const struct uniphy_cfg *cfg = uniphy->cfg;
+-+	const struct phy_init_tbl *tbl = cfg->init_seq;
+-+	void __iomem *base = uniphy->base;
+-+	struct device *dev = uniphy->dev;
+-+	int i;
+-+	int ret;
+-+
+-+	ret = regulator_enable(uniphy->vreg);
+-+	if (ret)
+-+		return dev_err_probe(dev, ret, "failed to enable regulator\n");
+-+
+-+	ret = reset_control_assert(uniphy->reset);
+-+	if (ret)
+-+		goto err_disable_regulator;
+-+
+-+	usleep_range(1, 5);
+-+
+-+	ret = reset_control_deassert(uniphy->reset);
+-+	if (ret)
+-+		goto err_disable_regulator;
+-+
+-+	ret = uniphy_usb_mux_enable(uniphy, true);
+-+	if (ret)
+-+		goto err_assert_reset;
+-+
+-+	ret = clk_bulk_prepare_enable(uniphy->num_clks, uniphy->clks);
+-+	if (ret)
+-+		goto err_disable_mux;
+-+
+-+	/* PHY autoload delay. */
+-+	usleep_range(35, 40);
+-+
+-+	for (i = 0; i < cfg->num_init_seq; i++)
+-+		writel(tbl[i].val, base + tbl[i].offset);
+-+
+-+	return 0;
+-+
+-+err_disable_mux:
+-+	uniphy_usb_mux_enable(uniphy, false);
+-+err_assert_reset:
+-+	reset_control_assert(uniphy->reset);
+-+err_disable_regulator:
+-+	regulator_disable(uniphy->vreg);
+-+	return ret;
+-+}
+-+
+-+static int uniphy_usb_shutdown(struct phy *phy)
+-+{
+-+	struct uniphy_usb *uniphy = phy_get_drvdata(phy);
+-+
+-+	clk_bulk_disable_unprepare(uniphy->num_clks, uniphy->clks);
+-+	uniphy_usb_mux_enable(uniphy, false);
+-+	reset_control_assert(uniphy->reset);
+-+	regulator_disable(uniphy->vreg);
+-+
+-+	return 0;
+-+}
+-+
+-+static const struct phy_ops uniphy_usb_ops = {
+-+	.power_on = uniphy_usb_init,
+-+	.power_off = uniphy_usb_shutdown,
+-+	.owner = THIS_MODULE,
+-+};
+-+
+-+static void phy_clk_release_provider(void *res)
+-+{
+-+	of_clk_del_provider(res);
+-+}
+-+
+-+static int phy_pipe_clk_register(struct uniphy_usb *uniphy,
+-+				 struct device_node *np)
+-+{
+-+	struct clk_fixed_rate *fixed = &uniphy->pipe_clk_fixed;
+-+	struct device *dev = uniphy->dev;
+-+	struct clk_init_data init = {};
+-+	int ret;
+-+
+-+	ret = of_property_read_string(np, "clock-output-names", &init.name);
+-+	if (ret)
+-+		return dev_err_probe(dev, ret,
+-+				     "%pOFn: missing clock-output-names\n", np);
+-+
+-+	init.ops = &clk_fixed_rate_ops;
+-+	fixed->fixed_rate = 250000000;
+-+	fixed->hw.init = &init;
+-+
+-+	ret = devm_clk_hw_register(dev, &fixed->hw);
+-+	if (ret)
+-+		return ret;
+-+
+-+	ret = of_clk_add_hw_provider(np, of_clk_hw_simple_get, &fixed->hw);
+-+	if (ret)
+-+		return ret;
+-+
+-+	return devm_add_action_or_reset(dev, phy_clk_release_provider, np);
+-+}
+-+
+-+static int qcom_uniphy_usb_probe(struct platform_device *pdev)
+-+{
+-+	struct device *dev = &pdev->dev;
+-+	struct phy_provider *phy_provider;
+-+	struct uniphy_usb *uniphy;
+-+	int ret;
+-+
+-+	uniphy = devm_kzalloc(dev, sizeof(*uniphy), GFP_KERNEL);
+-+	if (!uniphy)
+-+		return -ENOMEM;
+-+
+-+	uniphy->dev = dev;
+-+	uniphy->cfg = of_device_get_match_data(dev);
+-+	if (!uniphy->cfg)
+-+		return -EINVAL;
+-+
+-+	uniphy->base = devm_platform_ioremap_resource(pdev, 0);
+-+	if (IS_ERR(uniphy->base))
+-+		return PTR_ERR(uniphy->base);
+-+
+-+	ret = devm_clk_bulk_get_all(dev, &uniphy->clks);
+-+	if (ret < 0)
+-+		return dev_err_probe(dev, ret, "failed to get clocks\n");
+-+	uniphy->num_clks = ret;
+-+
+-+	uniphy->tcsr = syscon_regmap_lookup_by_phandle_args(
+-+		dev->of_node, "qcom,phy-usb-mux-sel",
+-+		1, &uniphy->usb_mux_offset);
+-+	if (IS_ERR(uniphy->tcsr))
+-+		return dev_err_probe(dev, PTR_ERR(uniphy->tcsr),
+-+				     "failed to get USB mux\n");
+-+
+-+	uniphy->reset = devm_reset_control_get_exclusive_by_index(dev, 0);
+-+	if (IS_ERR(uniphy->reset))
+-+		return dev_err_probe(dev, PTR_ERR(uniphy->reset),
+-+				     "failed to get reset\n");
+-+
+-+	uniphy->vreg = devm_regulator_get(dev, "vdd");
+-+	if (IS_ERR(uniphy->vreg))
+-+		return dev_err_probe(dev, PTR_ERR(uniphy->vreg),
+-+				     "failed to get vdd regulator\n");
+-+
+-+	ret = phy_pipe_clk_register(uniphy, dev->of_node);
+-+	if (ret)
+-+		return dev_err_probe(dev, ret,
+-+				     "failed to register pipe clock\n");
+-+
+-+	uniphy->phy = devm_phy_create(dev, NULL, &uniphy_usb_ops);
+-+	if (IS_ERR(uniphy->phy))
+-+		return dev_err_probe(dev, PTR_ERR(uniphy->phy),
+-+				     "failed to create PHY\n");
+-+
+-+	phy_set_drvdata(uniphy->phy, uniphy);
+-+
+-+	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+-+	return PTR_ERR_OR_ZERO(phy_provider);
+-+}
+-+
+-+static const struct of_device_id qcom_uniphy_usb_of_match[] = {
+-+	{
+-+		.compatible = "qcom,ipq5332-usb-uniphy",
+-+		.data = &ipq5332_usb_uniphy_cfg,
+-+	},
+-+	{}
+-+};
+-+MODULE_DEVICE_TABLE(of, qcom_uniphy_usb_of_match);
+-+
+-+static struct platform_driver qcom_uniphy_usb_driver = {
+-+	.probe = qcom_uniphy_usb_probe,
+-+	.driver = {
+-+		.of_match_table = qcom_uniphy_usb_of_match,
+-+		.name = "qcom-uniphy-usb",
+-+	},
+-+};
+-+module_platform_driver(qcom_uniphy_usb_driver);
+-+
+-+MODULE_DESCRIPTION("Qualcomm IPQ5332 Super-Speed USB UNIPHY driver");
+-+MODULE_LICENSE("GPL");

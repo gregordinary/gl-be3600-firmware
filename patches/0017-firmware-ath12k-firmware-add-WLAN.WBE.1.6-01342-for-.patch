@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gregordinary <33880035+gregordinary@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 05:11:13 +0000
+Subject: [PATCH] firmware: ath12k-firmware: add WLAN.WBE.1.6-01342 for IPQ5332
+ and QCN6432
+
+Fetch Qualcomm's release from its public repository and check every file
+against its SHA-256. No firmware file is part of this commit.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/package/firmware/ath12k-firmware/Makefile b/package/firmware/ath12k-firmware/Makefile
+new file mode 100644
+index 0000000000000000000000000000000000000000..cdd491ce9bf9c4e22728f6abfb409bf263dfc1b1
+--- /dev/null
++++ b/package/firmware/ath12k-firmware/Makefile
+@@ -0,0 +1,97 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++include $(TOPDIR)/rules.mk
++
++PKG_NAME:=ath12k-firmware
++PKG_VERSION:=1.6.01342
++PKG_RELEASE:=1
++
++# Qualcomm's own repository for ath12k firmware, at one commit. The server makes
++# an archive of each chip's directory. Its archives of one commit are always the
++# same, so they can be checked against a hash.
++FW_COMMIT:=41261ae4776e7103dbc1909b3bb81215d78a0c01
++FW_URL:=https://git.codelinaro.org/clo/ath-firmware/ath12k-firmware/-
++FW_RELEASE:=WLAN.WBE.1.6-01342-QCAHKSWPL_SILICONZ-1
++
++PKG_FLAGS:=nonshared
++PKG_LICENSE_FILES:=LICENSE.qca_firmware Notice.txt
++
++include $(INCLUDE_DIR)/package.mk
++
++RSTRIP:=:
++STRIP:=:
++
++# $(1): chip, $(2): SHA-256
++define FirmwareArchive
++define Download/$(1)
++  URL:=$(FW_URL)/archive/$(FW_COMMIT)
++  URL_FILE:=ath12k-firmware-$(FW_COMMIT).tar?path=$(1)/hw1.0/1.6
++  FILE:=ath12k-firmware-$(PKG_VERSION)-$(1).tar
++  HASH:=$(2)
++endef
++$$(eval $$(call Download,$(1)))
++endef
++
++$(eval $(call FirmwareArchive,IPQ5332,150df18c45461efcb98e516451e72f3ceaa27000a8616424d6809ca9046744c1))
++$(eval $(call FirmwareArchive,QCN6432,21cdd65aac8379bd96129e9fa97d90f9fea64c9cf2a33cb33c4119aa0e19b840))
++
++define Download/license
++  URL:=$(FW_URL)/raw/$(FW_COMMIT)
++  URL_FILE:=LICENSE.qca_firmware
++  FILE:=ath12k-firmware-$(PKG_VERSION)-LICENSE.qca_firmware
++  HASH:=c703309f8b71a56d9e1d8ff102d308d65ee99ffdee064898a5ffb104a4a85cd6
++endef
++$(eval $(call Download,license))
++
++define Package/ath12k-firmware-default
++  SECTION:=firmware
++  CATEGORY:=Firmware
++  URL:=https://git.codelinaro.org/clo/ath-firmware/ath12k-firmware
++  DEPENDS:=@TARGET_qualcommbe
++endef
++
++define Package/ath12k-firmware-ipq5332
++  $(Package/ath12k-firmware-default)
++  TITLE:=IPQ5332 ath12k firmware (WLAN.WBE.1.6-01342)
++endef
++
++define Package/ath12k-firmware-qcn6432
++  $(Package/ath12k-firmware-default)
++  DEPENDS+=+ath12k-firmware-ipq5332
++  TITLE:=QCN6432 ath12k firmware (WLAN.WBE.1.6-01342)
++endef
++
++define Build/Prepare
++	mkdir -p $(PKG_BUILD_DIR)
++	for chip in IPQ5332 QCN6432; do \
++		tar -C $(PKG_BUILD_DIR) --strip-components=1 --no-same-owner \
++			-xf $(DL_DIR)/ath12k-firmware-$(PKG_VERSION)-$$$$chip.tar || exit 1; \
++	done
++	cp $(DL_DIR)/ath12k-firmware-$(PKG_VERSION)-LICENSE.qca_firmware \
++		$(PKG_BUILD_DIR)/LICENSE.qca_firmware
++	cp $(PKG_BUILD_DIR)/IPQ5332/hw1.0/1.6/$(FW_RELEASE)/Notice.txt $(PKG_BUILD_DIR)/
++endef
++
++define Build/Compile
++endef
++
++define Package/ath12k-firmware-ipq5332/install
++	$(INSTALL_DIR) $(1)/lib/firmware/ath12k/IPQ5332/hw1.0
++	$(INSTALL_DATA) \
++		$(patsubst %,$(PKG_BUILD_DIR)/IPQ5332/hw1.0/1.6/$(FW_RELEASE)/%.mbn,iu_fw q6_fw0 q6_fw1 q6_fw4) \
++		$(1)/lib/firmware/ath12k/IPQ5332/hw1.0/
++endef
++
++define Package/ath12k-firmware-qcn6432/install
++	$(INSTALL_DIR) $(1)/lib/firmware/ath12k/QCN6432/hw1.0
++	$(INSTALL_DATA) \
++		$(patsubst %,$(PKG_BUILD_DIR)/QCN6432/hw1.0/1.6/$(FW_RELEASE)/%.mbn,iu_fw q6_fw2) \
++		$(1)/lib/firmware/ath12k/QCN6432/hw1.0/
++	# The shared read-only image is loaded by the radio that probes first,
++	# from its own directory
++	$(LN) ../../IPQ5332/hw1.0/q6_fw4.mbn \
++		$(1)/lib/firmware/ath12k/QCN6432/hw1.0/q6_fw4.mbn
++endef
++
++$(eval $(call BuildPackage,ath12k-firmware-ipq5332))
++$(eval $(call BuildPackage,ath12k-firmware-qcn6432))

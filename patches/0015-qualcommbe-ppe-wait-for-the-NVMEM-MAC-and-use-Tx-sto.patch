@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gregordinary <33880035+gregordinary@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 01:21:21 +0000
+Subject: [PATCH] qualcommbe: ppe: wait for the NVMEM MAC and use Tx
+ store-and-forward
+
+Take the NVMEM MAC deferral from the GL-BE3600 port in JiaY-shi's PR #10,
+so ports do not fall back to a random address when the ART partition is
+registered after the PPE, and the XGMAC Tx queue 0 store-and-forward fix
+from the SkeLLLa tree.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/target/linux/qualcommbe/patches-6.18/0526-net-ethernet-qualcomm-ppe-defer-for-nvmem-mac.patch b/target/linux/qualcommbe/patches-6.18/0526-net-ethernet-qualcomm-ppe-defer-for-nvmem-mac.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..733332edc86a5e6d883c5340fb34eb264c13dea7
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/0526-net-ethernet-qualcomm-ppe-defer-for-nvmem-mac.patch
+@@ -0,0 +1,153 @@
++From: JiaY-shi <shi05275@163.com>
++Date: Thu, 30 Jul 2026 16:00:00 +0800
++Subject: [PATCH] net: ethernet: qualcomm: ppe: defer for NVMEM MAC
++
++An Ethernet port's MAC address may be stored in an NVMEM provider which
++is registered after the PPE device, such as an MTD partition on SPI-NAND.
++Read all port MAC addresses before initializing the PPE and EDMA hardware.
++This caches available addresses in the device tree and safely defers the
++probe if a provider is not ready yet.
++
++Do not defer from edma_port_setup() after EDMA has been enabled.  Tearing
++down EDMA at that point can hang while synchronizing its active interrupts.
++Ports without an NVMEM cell, or with an invalid address, retain the driver's
++existing random address fallback.
++
++Rework the port initialization error path at the same time.  The existing
++path decrements the port index below zero before trying to release clocks,
++which makes a failure in edma_port_setup() unsafe.  Release the current port
++clock separately and then tear down only successfully created ports.
++
++Signed-off-by: JiaY-shi <shi05275@163.com>
++---
++--- a/drivers/net/ethernet/qualcomm/ppe/ppe.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/ppe.c
++@@ -355,6 +355,11 @@
++ 	ppe_dev->num_ports = data->num_ports;
++ 	ppe_dev->num_icc_paths = data->num_icc_paths;
++ 
+++	ret = ppe_port_mac_prepare(ppe_dev);
+++	if (ret)
+++		return dev_err_probe(dev, ret,
+++				     "PPE port MAC addresses not ready\n");
+++
++ 	ret = ppe_clock_init_and_reset(ppe_dev, data);
++ 	if (ret)
++ 		return dev_err_probe(dev, ret, "PPE clock config failed\n");
++--- a/drivers/net/ethernet/qualcomm/ppe/ppe_port.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_port.c
++@@ -1380,6 +1380,40 @@
++ }
++ 
++ /**
+++ * ppe_port_mac_prepare() - Resolve PPE port MAC addresses before HW setup
+++ * @ppe_dev: PPE device
+++ *
+++ * Resolve and cache NVMEM-backed MAC addresses before EDMA is enabled.  Only
+++ * an unavailable provider defers probing; missing or invalid addresses keep
+++ * the random MAC fallback in edma_port_setup().
+++ *
+++ * Return: 0 if probing may continue or -EPROBE_DEFER if a provider is pending.
+++ */
+++int ppe_port_mac_prepare(struct ppe_device *ppe_dev)
+++{
+++	struct device_node *ports_node, *port_node;
+++	u8 mac_addr[ETH_ALEN];
+++	int ret;
+++
+++	ports_node = of_get_child_by_name(ppe_dev->dev->of_node,
+++					  "ethernet-ports");
+++	if (!ports_node)
+++		return 0;
+++
+++	for_each_available_child_of_node(ports_node, port_node) {
+++		ret = of_get_mac_address(port_node, mac_addr);
+++		if (ret == -EPROBE_DEFER) {
+++			of_node_put(port_node);
+++			of_node_put(ports_node);
+++			return ret;
+++		}
+++	}
+++
+++	of_node_put(ports_node);
+++	return 0;
+++}
+++
+++/**
++  * ppe_port_mac_init() - Initialization of PPE ports for the PPE device
++  * @ppe_dev: PPE device
++  *
++@@ -1419,13 +1453,13 @@
++ 		ret = of_property_read_u32(port_node, "reg", &port);
++ 		if (ret) {
++ 			dev_err(ppe_dev->dev, "Failed to get port id\n");
++-			goto err_port_node;
+++			goto err_port_setup;
++ 		}
++ 
++ 		ret = of_get_phy_mode(port_node, &phy_mode);
++ 		if (ret) {
++ 			dev_err(ppe_dev->dev, "Failed to get phy mode\n");
++-			goto err_port_node;
+++			goto err_port_setup;
++ 		}
++ 
++ 		ppe_ports->port[i].ppe_dev = ppe_dev;
++@@ -1437,20 +1471,19 @@
++ 		ret = ppe_port_clock_init(&ppe_ports->port[i]);
++ 		if (ret) {
++ 			dev_err(ppe_dev->dev, "Failed to initialize port clocks\n");
++-			goto err_port_clk;
+++			goto err_port_setup;
++ 		}
++ 
++ 		ret = ppe_port_mac_hw_init(&ppe_ports->port[i]);
++ 		if (ret) {
++ 			dev_err(ppe_dev->dev, "Failed to initialize MAC hardware\n");
++-			goto err_port_node;
+++			goto err_port_clk;
++ 		}
++ 
++ 		ret = edma_port_setup(&ppe_ports->port[i]);
++ 		if (ret) {
++ 			dev_err(ppe_dev->dev, "QCOM EDMA port setup failed\n");
++-			i--;
++-			goto err_port_setup;
+++			goto err_port_clk;
++ 		}
++ 
++ 		i++;
++@@ -1459,20 +1492,16 @@
++ 	of_node_put(ports_node);
++ 	return 0;
++ 
+++err_port_clk:
+++	ppe_port_clock_deinit(&ppe_ports->port[i]);
++ err_port_setup:
++ 	/* Destroy edma ports created till now */
++-	while (i >= 0) {
++-		edma_port_destroy(&ppe_ports->port[i]);
++-		i--;
++-	}
++-
++-err_port_clk:
++ 	while (i) {
++ 		i--;
+++		edma_port_destroy(&ppe_ports->port[i]);
++ 		ppe_port_clock_deinit(&ppe_ports->port[i]);
++ 	}
++ 
++-err_port_node:
++ 	of_node_put(port_node);
++ err_ports_node:
++ 	of_node_put(ports_node);
++--- a/drivers/net/ethernet/qualcomm/ppe/ppe_port.h
+++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_port.h
++@@ -84,6 +84,7 @@
++ 	struct ppe_port port[] __counted_by(num);
++ };
++ 
+++int ppe_port_mac_prepare(struct ppe_device *ppe_dev);
++ int ppe_port_mac_init(struct ppe_device *ppe_dev);
++ void ppe_port_mac_deinit(struct ppe_device *ppe_dev);
++ int ppe_port_phylink_setup(struct ppe_port *ppe_port,
+diff --git a/target/linux/qualcommbe/patches-6.18/0546-net-ethernet-qualcomm-ppe-force-XGMAC-TX-queue-0-store-and-forward.patch b/target/linux/qualcommbe/patches-6.18/0546-net-ethernet-qualcomm-ppe-force-XGMAC-TX-queue-0-store-and-forward.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..9baceb2ec291a18e76b3264016223c578e3c80c8
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/0546-net-ethernet-qualcomm-ppe-force-XGMAC-TX-queue-0-store-and-forward.patch
+@@ -0,0 +1,46 @@
++From: Til Kaiser <mail@tk154.de>
++Date: Mon, 18 May 2026 00:00:00 +0200
++Subject: [PATCH] net: ethernet: qualcomm: ppe: force XGMAC TX queue 0 store-and-forward
++
++Observed on IPQ5332 XGMAC ports, small outbound packets increment
++tx_underflow_err unless MTL queue 0 is forced into store-and-forward
++mode. Program the TSF bit before enabling transmission so the queue
++is drained only after the frame has been buffered.
++
++Signed-off-by: Til Kaiser <mail@tk154.de>
++---
++diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_port.c b/drivers/net/ethernet/qualcomm/ppe/ppe_port.c
++index 8d96a99..6ede6c3 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/ppe_port.c
+++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_port.c
++@@ -906,6 +906,15 @@ static int ppe_port_xgmac_link_up(struct ppe_port *ppe_port,
++ 	}
++ 
++ 	reg = PPE_PORT_XGMAC_ADDR(port);
+++	/*
+++	 * Use store-and-forward for XGMAC MTL queue 0 so transmission
+++	 * starts only after the frame has been buffered.
+++	 */
+++	ret = regmap_update_bits(ppe_dev->regmap, reg + XGMAC_MTL_TXQ_OPMODE(0),
+++				 XGMAC_MTL_TXQ_TSF, XGMAC_MTL_TXQ_TSF);
+++	if (ret)
+++		return ret;
+++
++ 	val |= XGMAC_TXEN;
++ 	ret = regmap_update_bits(ppe_dev->regmap, reg + XGMAC_TX_CONFIG_ADDR,
++ 				 XGMAC_SPEED_M | XGMAC_TXEN, val);
++diff --git a/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h b/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
++index 77a9810..6ce6b7b 100644
++--- a/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
+++++ b/drivers/net/ethernet/qualcomm/ppe/ppe_regs.h
++@@ -782,6 +782,10 @@
++ #define XGMAC_JD				BIT(16)
++ #define XGMAC_TXEN				BIT(0)
++ 
+++/* XGMAC MTL Tx queue operating mode register */
+++#define XGMAC_MTL_TXQ_OPMODE(_q)		(0x00001100 + (0x80 * (_q)))
+++#define XGMAC_MTL_TXQ_TSF			BIT(1)
+++
++ /* XGMAC RX configuration register */
++ #define XGMAC_RX_CONFIG_ADDR			0x4
++ #define XGMAC_GPSL_M				GENMASK(29, 16)

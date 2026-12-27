@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gregordinary <33880035+gregordinary@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 05:11:14 +0000
+Subject: [PATCH] firmware: add the GL-BE3600's Wi-Fi board data
+
+Fetch GL.iNet's firmware image 4.10.3 from its download server, and take
+the board data and the regulatory data of both radios out of it. The
+image and the four files are each checked against a SHA-256. No data file
+is part of this commit.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/package/firmware/gl-be3600-wifi-data/Makefile b/package/firmware/gl-be3600-wifi-data/Makefile
+new file mode 100644
+index 0000000000000000000000000000000000000000..6c365c2865748365f04357a6b9264b3a5d4bd850
+--- /dev/null
++++ b/package/firmware/gl-be3600-wifi-data/Makefile
+@@ -0,0 +1,56 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++include $(TOPDIR)/rules.mk
++
++PKG_NAME:=gl-be3600-wifi-data
++PKG_VERSION:=4.10.3
++PKG_RELEASE:=1
++
++# GL.iNet's own firmware for this router. Four data files are taken out of it,
++# and nothing else from it reaches the image.
++PKG_SOURCE:=be3600-4.10.3_release1-1132-1124-1795515056.bin
++PKG_SOURCE_URL:=https://fw.gl-inet.com/firmware/be3600/release/
++PKG_HASH:=99749bd7a7fff779c88c09f011e73eb73ad8738bad6643eebe0e7ad695950252
++
++PKG_FLAGS:=nonshared
++
++include $(INCLUDE_DIR)/package.mk
++
++define Package/gl-be3600-wifi-data
++  SECTION:=firmware
++  CATEGORY:=Firmware
++  TITLE:=Wi-Fi board data for the GL.iNet GL-BE3600
++  DEPENDS:=@TARGET_qualcommbe
++endef
++
++define Package/gl-be3600-wifi-data/description
++Board data for board IDs 27 (IPQ5332) and 96 (QCN6432), and the regulatory
++data of both radios, as GL.iNet's firmware for the GL-BE3600 carries them.
++endef
++
++STOCK_FILES:=bdwlan.b1b regdb.bin qcn6432/bdwlan.b0060 qcn6432/regdb.bin
++
++define Build/Prepare
++	mkdir -p $(PKG_BUILD_DIR)
++	python3 ./files/extract.py wifi-fw $(DL_DIR)/$(PKG_SOURCE) $(PKG_BUILD_DIR)/wifi_fw.img
++	$(STAGING_DIR_HOST)/bin/unsquashfs4 -no-progress -force -dest $(PKG_BUILD_DIR)/stock \
++		$(PKG_BUILD_DIR)/wifi_fw.img $(STOCK_FILES)
++	cd $(PKG_BUILD_DIR)/stock && sha256sum -c $(CURDIR)/files/sha256sums
++endef
++
++define Build/Compile
++	python3 ./files/extract.py board $(PKG_BUILD_DIR)/board-2.ipq5332 \
++		27=$(PKG_BUILD_DIR)/stock/bdwlan.b1b
++	python3 ./files/extract.py board $(PKG_BUILD_DIR)/board-2.qcn6432 \
++		96=$(PKG_BUILD_DIR)/stock/qcn6432/bdwlan.b0060
++endef
++
++define Package/gl-be3600-wifi-data/install
++	$(INSTALL_DIR) $(1)/lib/firmware/ath12k/IPQ5332/hw1.0 $(1)/lib/firmware/ath12k/QCN6432/hw1.0
++	$(INSTALL_DATA) $(PKG_BUILD_DIR)/board-2.ipq5332 $(1)/lib/firmware/ath12k/IPQ5332/hw1.0/board-2.bin
++	$(INSTALL_DATA) $(PKG_BUILD_DIR)/stock/regdb.bin $(1)/lib/firmware/ath12k/IPQ5332/hw1.0/regdb.bin
++	$(INSTALL_DATA) $(PKG_BUILD_DIR)/board-2.qcn6432 $(1)/lib/firmware/ath12k/QCN6432/hw1.0/board-2.bin
++	$(INSTALL_DATA) $(PKG_BUILD_DIR)/stock/qcn6432/regdb.bin $(1)/lib/firmware/ath12k/QCN6432/hw1.0/regdb.bin
++endef
++
++$(eval $(call BuildPackage,gl-be3600-wifi-data))
+diff --git a/package/firmware/gl-be3600-wifi-data/files/extract.py b/package/firmware/gl-be3600-wifi-data/files/extract.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..214664f63b58f6567fef06de574d3c3c7aca733b
+--- /dev/null
++++ b/package/firmware/gl-be3600-wifi-data/files/extract.py
+@@ -0,0 +1,80 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-only
++"""Take the GL-BE3600's Wi-Fi board data out of a GL.iNet firmware image.
++
++extract.py wifi-fw IMAGE OUT          write the image's wifi_fw UBI volume
++extract.py board OUT ID=FILE [...]    pack board files into an ath12k board-2.bin
++"""
++import struct
++import sys
++
++LAYOUT_VOLUME = 0x7FFFEFFF
++
++
++def ubi_volume(image, wanted):
++    """Return the data of one volume of the UBI image."""
++    start = image.find(b"UBI#")
++    if start < 0:
++        sys.exit("no UBI image found")
++    peb = next(s for s in (0x10000, 0x20000, 0x40000, 0x80000)
++               if image[start + s:start + s + 4] == b"UBI#")
++    names, volumes = {}, {}
++    for pos in range(start, len(image) - peb + 1, peb):
++        if image[pos:pos + 4] != b"UBI#":
++            break
++        vid, data = struct.unpack(">II", image[pos + 16:pos + 24])
++        header = image[pos + vid:pos + vid + 64]
++        if header[:4] != b"UBI!":
++            continue
++        volume, block = struct.unpack(">II", header[8:16])
++        body = image[pos + data:pos + peb]
++        if volume != LAYOUT_VOLUME:
++            volumes.setdefault(volume, {})[block] = body
++            continue
++        for index in range(128):
++            record = body[index * 172:(index + 1) * 172]
++            if struct.unpack(">I", record[:4])[0]:
++                length = struct.unpack(">H", record[14:16])[0]
++                names[record[16:16 + length].decode()] = index
++    if wanted not in names:
++        sys.exit(f"no UBI volume {wanted!r}, found {sorted(names)}")
++    blocks = volumes[names[wanted]]
++    return b"".join(blocks[i] for i in sorted(blocks))
++
++
++def element(kind, body):
++    """Return one tagged element of a board-2.bin, padded to four bytes."""
++    return struct.pack("<II", kind, len(body)) + body + b"\0" * (-len(body) % 4)
++
++
++def board_file(entries):
++    """Return a board-2.bin that holds one entry for each board ID."""
++    out = b"QCA-ATH12K-BOARD\0"
++    out += b"\0" * (-len(out) % 4)
++    for board_id, data in entries:
++        name = f"bus=ahb,qmi-chip-id=0,qmi-board-id={board_id}".encode()
++        out += element(0, element(0, name) + element(1, data))
++    return out
++
++
++def read(path):
++    """Return the bytes of a file."""
++    with open(path, "rb") as f:
++        return f.read()
++
++
++def main():
++    """Run one of the two commands."""
++    if len(sys.argv) == 4 and sys.argv[1] == "wifi-fw":
++        out, data = sys.argv[3], ubi_volume(read(sys.argv[2]), "wifi_fw")
++    elif len(sys.argv) >= 4 and sys.argv[1] == "board":
++        pairs = (arg.split("=", 1) for arg in sys.argv[3:])
++        out, data = sys.argv[2], board_file([(int(i), read(f)) for i, f in pairs])
++    else:
++        sys.exit(__doc__)
++    with open(out, "wb") as f:
++        f.write(data)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/package/firmware/gl-be3600-wifi-data/files/sha256sums b/package/firmware/gl-be3600-wifi-data/files/sha256sums
+new file mode 100644
+index 0000000000000000000000000000000000000000..c025c11d0e193b38963c2e78612aa468770bb39a
+--- /dev/null
++++ b/package/firmware/gl-be3600-wifi-data/files/sha256sums
+@@ -0,0 +1,4 @@
++338bc05b94376f485b2990ab53aea937b216eb6bb1192cc76c24307afcd03c64  bdwlan.b1b
++915cb06a5720eaa10ae549a81ea72f487012da42212bcfbf0d585bc951730d20  regdb.bin
++6631817d8e0a558100b15f54e08993e5deb3a13d1eab5f39dfb5b1cfec45d287  qcn6432/bdwlan.b0060
++124ed3ba4c0b2cd6f000450a7fe3d64efea8fc9216d4de082facc3d5cd188502  qcn6432/regdb.bin

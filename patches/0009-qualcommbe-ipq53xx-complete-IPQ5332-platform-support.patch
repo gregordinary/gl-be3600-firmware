@@ -1,0 +1,3451 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JiaY-shi <shi05275@163.com>
+Date: Mon, 21 Sep 2026 21:32:15 +0800
+Subject: [PATCH] qualcommbe: ipq53xx: complete IPQ5332 platform support
+
+Signed-off-by: JiaY-shi <shi05275@163.com>
+(cherry picked from commit 25a09ed85a15351868e611aa0bcc99174ebf09e9)
+
+diff --git a/target/linux/qualcommbe/config-6.18 b/target/linux/qualcommbe/config-6.18
+index c7bbcb988d314cfa251728270b39b196f28b9fb4..357269c18182df6dae8bba500cbf264d62e7b62e 100644
+--- a/target/linux/qualcommbe/config-6.18
++++ b/target/linux/qualcommbe/config-6.18
+@@ -476,6 +476,8 @@ CONFIG_QUEUED_SPINLOCKS=y
+ CONFIG_RANDSTRUCT_NONE=y
+ CONFIG_RAS=y
+ CONFIG_RATIONAL=y
++CONFIG_REALTEK_PHY=y
++CONFIG_REALTEK_PHY_HWMON=y
+ CONFIG_REGMAP=y
+ CONFIG_REGMAP_I2C=y
+ CONFIG_REGMAP_MMIO=y
+diff --git a/target/linux/qualcommbe/ipq53xx/config-default b/target/linux/qualcommbe/ipq53xx/config-default
+index 3292dcdef65c39646611b0287cf2c30f1daa7e77..4fb2f3292f284ee5f3e3d851ee8ec788331c0257 100644
+--- a/target/linux/qualcommbe/ipq53xx/config-default
++++ b/target/linux/qualcommbe/ipq53xx/config-default
+@@ -1,6 +1,6 @@
+ CONFIG_AQUANTIA_PHY=y
+-CONFIG_ARM_PSCI_CPUIDLE_DOMAIN=y
+-CONFIG_DT_IDLE_GENPD=y
++CONFIG_BUFFER_HEAD=y
++CONFIG_CRC_ITU_T=y
+ CONFIG_F2FS_FS=y
+ CONFIG_GRO_CELLS=y
+ CONFIG_INTERCONNECT_QCOM=y
+@@ -24,6 +24,7 @@ CONFIG_IPQ_NSSCC_QCA8K=y
+ # CONFIG_LEDS_QCOM_LPG is not set
+ CONFIG_MDIO_BITBANG=y
+ CONFIG_MDIO_GPIO=y
++CONFIG_MDIO_I2C=y
+ # CONFIG_MFD_HI6421_SPMI is not set
+ CONFIG_MFD_SPMI_PMIC=y
+ CONFIG_MTD_SPI_NAND=y
+@@ -34,21 +35,24 @@ CONFIG_NET_DSA_TAG_QCA=y
+ # CONFIG_NVMEM_SPMI_SDAM is not set
+ CONFIG_PHY_QCOM_UNIPHY_PCIE_28LP=y
+ CONFIG_PHYLINK=y
++CONFIG_PHY_QCOM_M31_USB=y
++CONFIG_PHY_QCOM_UNIPHY_USB=y
+ CONFIG_PINCTRL_IPQ5332=y
+ CONFIG_PINCTRL_QCOM_SPMI_PMIC=y
+ # CONFIG_PM8916_WATCHDOG is not set
+-CONFIG_PM_GENERIC_DOMAINS=y
+-CONFIG_PM_GENERIC_DOMAINS_OF=y
+ # CONFIG_POWER_RESET_QCOM_PON is not set
++CONFIG_PSTORE=y
++CONFIG_PSTORE_COMPRESS=y
++CONFIG_PSTORE_CONSOLE=y
++CONFIG_PSTORE_RAM=y
+ CONFIG_QCA83XX_PHY=y
+-CONFIG_QCOM_APM=y
+ # CONFIG_QCOM_CLK_SMD_RPM is not set
+ # CONFIG_QCOM_COINCELL is not set
+-CONFIG_QCOM_GDSC=y
+ # CONFIG_QCOM_RPMPD is not set
+ CONFIG_QCOM_SMD_RPM=y
+ CONFIG_QCOM_SPMI_ADC5=y
+ # CONFIG_QCOM_SPMI_RRADC is not set
++CONFIG_QCOM_TMEL_QMP_MAILBOX=y
+ CONFIG_QCOM_VADC_COMMON=y
+ CONFIG_REGMAP_SPMI=y
+ CONFIG_REGULATOR_CPR3=y
+@@ -58,6 +62,8 @@ CONFIG_REGULATOR_QCOM_SMD_RPM=y
+ CONFIG_REGULATOR_QCOM_SPMI=y
+ CONFIG_REGULATOR_USERSPACE_CONSUMER=y
+ CONFIG_RTC_DRV_PM8XXX=y
++CONFIG_RTL8261N_PHY=y
++CONFIG_SFP=y
+ CONFIG_SPI_QPIC_SNAND=y
+ CONFIG_SPMI=y
+ # CONFIG_SPMI_HISI3670 is not set
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-01-mailbox-tmelite-qmp-Introduce-TMEL-QMP-mailbox-drive.patch b/target/linux/qualcommbe/patches-6.18/2000-01-mailbox-tmelite-qmp-Introduce-TMEL-QMP-mailbox-drive.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..d864c4e77b877a1d4c828ae5fe35430ec20c088b
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-01-mailbox-tmelite-qmp-Introduce-TMEL-QMP-mailbox-drive.patch
+@@ -0,0 +1,1007 @@
++From d5c31cdb0652c5c7fbd9c5d1484c1b23022eb536 Mon Sep 17 00:00:00 2001
++From: Sricharan Ramabadhran <quic_srichara@quicinc.com>
++Date: Thu, 27 Mar 2025 23:47:50 +0530
++Subject: [PATCH 2007/2034] mailbox: tmelite-qmp: Introduce TMEL QMP mailbox
++ driver
++
++This mailbox facilitates the communication between the TMEL server
++subsystem (Trust Management Engine Lite) and the TMEL client
++(APPSS/BTSS/AUDIOSS), used for secure services like secure image
++authentication, enable/disable efuses, crypto services etc. Each client in
++the SoC has its own block of message RAM and IRQ for communication with the
++TMEL SS. The protocol used to communicate in the message RAM is known as
++Qualcomm Messaging Protocol (QMP).
++
++Remote proc driver subscribes to this mailbox and uses the
++mbox_send_message to use TMEL to securely authenticate/teardown the images.
++
++Signed-off-by: Sricharan Ramabadhran <quic_srichara@quicinc.com>
++The client header is supplied by generic pending patch 830-01.
++
++---
++ drivers/mailbox/Kconfig             |  10 +
++ drivers/mailbox/Makefile            |   2 +
++ drivers/mailbox/qcom-tmel-qmp.c     | 947 ++++++++++++++++++++++++++++
++ 3 files changed, 959 insertions(+)
++ create mode 100644 drivers/mailbox/qcom-tmel-qmp.c
++
++--- a/drivers/mailbox/Kconfig
+++++ b/drivers/mailbox/Kconfig
++@@ -349,6 +349,16 @@ config QCOM_IPCC
++ 	  acts as an interrupt controller for receiving interrupts from clients.
++ 	  Say Y here if you want to build this driver.
++ 
+++config QCOM_TMEL_QMP_MAILBOX
+++	tristate "QCOM Mailbox Protocol(QMP) for TMEL SS"
+++	depends on ARCH_QCOM || COMPILE_TEST
+++	help
+++	  Say yes to add support for the QMP Mailbox Protocol driver for
+++	  Trust Management Engine Lite Sub System (TMEL SS).
+++	  QMP is a lightweight communication protocol for sending messages to
+++	  TMEL. This protocol fits into the Generic Mailbox Framework.
+++	  QMP uses a mailbox registers.
+++
++ config THEAD_TH1520_MBOX
++ 	tristate "T-head TH1520 Mailbox"
++ 	depends on ARCH_THEAD || COMPILE_TEST
++--- a/drivers/mailbox/Makefile
+++++ b/drivers/mailbox/Makefile
++@@ -75,6 +75,8 @@ obj-$(CONFIG_QCOM_CPUCP_MBOX)	+= qcom-cp
++ 
++ obj-$(CONFIG_QCOM_IPCC)		+= qcom-ipcc.o
++ 
+++obj-$(CONFIG_QCOM_TMEL_QMP_MAILBOX) += qcom-tmel-qmp.o
+++
++ obj-$(CONFIG_THEAD_TH1520_MBOX)	+= mailbox-th1520.o
++ 
++ obj-$(CONFIG_CIX_MBOX)	+= cix-mailbox.o
++--- /dev/null
+++++ b/drivers/mailbox/qcom-tmel-qmp.c
++@@ -0,0 +1,947 @@
+++// SPDX-License-Identifier: GPL-2.0
+++/*
+++ * Copyright (c) 2025 Qualcomm Innovation Center, Inc. All rights reserved.
+++ */
+++
+++#include <linux/cleanup.h>
+++#include <linux/dma-mapping.h>
+++#include <linux/interrupt.h>
+++#include <linux/mailbox_client.h>
+++#include <linux/mailbox_controller.h>
+++#include <linux/mailbox/tmelcom-qmp.h>
+++#include <linux/platform_device.h>
+++#include <linux/uio.h>
+++
+++#define QMP_NUM_CHANS		0x1
+++#define QMP_TOUT_MS		1000
+++#define QMP_CTRL_DATA_SIZE	4
+++#define QMP_MAX_PKT_SIZE	0x18
+++#define QMP_UCORE_DESC_OFFSET	0x1000
+++#define QMP_SEND_TIMEOUT	30000
+++
+++#define QMP_HW_MBOX_SIZE		32
+++#define QMP_MBOX_RSV_SIZE		4
+++#define QMP_MBOX_IPC_PACKET_SIZE	(QMP_HW_MBOX_SIZE - QMP_CTRL_DATA_SIZE - QMP_MBOX_RSV_SIZE)
+++#define QMP_MBOX_IPC_MAX_PARAMS		5
+++
+++#define QMP_MAX_PARAM_IN_PARAM_ID	14
+++#define QMP_PARAM_CNT_FOR_OUTBUF	3
+++#define QMP_SRAM_IPC_MAX_PARAMS		(QMP_MAX_PARAM_IN_PARAM_ID * QMP_PARAM_CNT_FOR_OUTBUF)
+++#define QMP_SRAM_IPC_MAX_BUF_SIZE	(QMP_SRAM_IPC_MAX_PARAMS * sizeof(u32))
+++
+++#define TMEL_ERROR_GENERIC		(0x1u)
+++#define TMEL_ERROR_NOT_SUPPORTED	(0x2u)
+++#define TMEL_ERROR_BAD_PARAMETER	(0x3u)
+++#define TMEL_ERROR_BAD_MESSAGE		(0x4u)
+++#define TMEL_ERROR_BAD_ADDRESS		(0x5u)
+++#define TMEL_ERROR_TMELCOM_FAILURE	(0x6u)
+++#define TMEL_ERROR_TMEL_BUSY		(0x7u)
+++
+++/*
+++ * mbox data can be shared over mem or sram
+++ */
+++enum ipc_type {
+++	IPC_MBOX_MEM,
+++	IPC_MBOX_SRAM,
+++};
+++
+++/*
+++ * mbox header indicates the type of payload and action required.
+++ */
+++struct ipc_header {
+++	u8 ipc_type:1;
+++	u8 msg_len:7;
+++	u8 msg_type;
+++	u8 action_id;
+++	s8 response;
+++};
+++
+++struct mbox_payload {
+++	u32 param[QMP_MBOX_IPC_MAX_PARAMS];
+++};
+++
+++struct sram_payload {
+++	u32 payload_ptr;
+++	u32 payload_len;
+++};
+++
+++union ipc_payload {
+++	struct mbox_payload mbox_payload;
+++	struct sram_payload sram_payload;
+++};
+++
+++struct tmel_ipc_pkt {
+++	struct ipc_header msg_hdr;
+++	union ipc_payload payload;
+++};
+++
+++/**
+++ * enum qmp_local_state - definition of the local state machine
+++ * @LINK_DISCONNECTED: Init state, waiting for ucore to start
+++ * @LINK_NEGOTIATION: Set local link state to up, wait for ucore ack
+++ * @LINK_CONNECTED: Link state up, channel not connected
+++ * @LOCAL_CONNECTING: Channel opening locally, wait for ucore ack
+++ * @CHANNEL_CONNECTED: Channel fully opened
+++ * @LOCAL_DISCONNECTING: Channel disconnected locally, wait for ucore ack
+++ */
+++enum qmp_local_state {
+++	LINK_DISCONNECTED,
+++	LINK_NEGOTIATION,
+++	LINK_CONNECTED,
+++	LOCAL_CONNECTING,
+++	CHANNEL_CONNECTED,
+++	LOCAL_DISCONNECTING,
+++};
+++
+++/**
+++ * struct qmp_channel_desc - IPC bits
+++ * @bits: Var to access each member
+++ * @val: u32 representation of above
+++ */
+++union qmp_channel_desc {
+++	struct {
+++		u32 link_state:1;
+++		u32 link_state_ack:1;
+++		u32 ch_state:1;
+++		u32 ch_state_ack:1;
+++		u32 tx:1;
+++		u32 tx_ack:1;
+++		u32 rx_done:1;
+++		u32 rx_done_ack:1;
+++		u32 reserved:8;
+++		u32 frag_size:8;
+++		u32 rem_frag_count:8;
+++	} bits;
+++	unsigned int val;
+++};
+++
+++/**
+++ * struct qmp_device - local information for managing a single mailbox
+++ * @dev: The device that corresponds to this mailbox
+++ * @mcore_desc: Local core (APSS) mailbox descriptor
+++ * @ucore_desc: Remote core (TME-L) mailbox descriptor
+++ * @mcore: Local core (APSS) channel descriptor
+++ * @ucore: Remote core (TME-L) channel descriptor
+++ * @rx_pkt: Buffer to pass to client, holds received data from mailbox
+++ * @mbox_client: Mailbox client for the IPC interrupt
+++ * @mbox_chan: Mailbox client chan for the IPC interrupt
+++ * @local_state: Current state of mailbox protocol
+++ * @tx_lock: Serialize access for writes to mailbox
+++ * @link_complete: Use to block until link negotiation with remote proc
+++ * @ch_complete: Use to block until the channel is fully opened
+++ * @tx_sent: True if tx is sent and remote proc has not sent ack
+++ */
+++struct qmp_device {
+++	struct device *dev;
+++
+++	void __iomem *mcore_desc;
+++	void __iomem *ucore_desc;
+++	union qmp_channel_desc mcore;
+++	union qmp_channel_desc ucore;
+++
+++	struct kvec rx_pkt;
+++
+++	struct mbox_client mbox_client;
+++	struct mbox_chan *mbox_chan;
+++
+++	enum qmp_local_state local_state;
+++
+++	/*
+++	 * Serialize access to mcore IPC descriptors.
+++	 * mcore refers to the IPC request descriptors sent to TMEL,
+++	 * protecting it from various SM transitions using this.
+++	 */
+++	spinlock_t tx_lock;
+++
+++	struct completion link_complete;
+++	struct completion ch_complete;
+++
+++	atomic_t tx_sent;
+++};
+++
+++/**
+++ * struct tmel - tmel controller instance
+++ * @dev: The device that corresponds to this mailbox
+++ * @ctrl: Mailbox controller for use by tmel clients
+++ * @mdev: qmp_device associated with this tmel instance
+++ * @pkt: Buffer from client, to be sent over mailbox
+++ * @ipc_pkt: wrapper used for prepare/un_prepare
+++ * @sram_dma_addr: mailbox sram address to copy the data
+++ * @waitq: Use to wait for posted messages completion
+++ * @rx_done: Use to indicate receive completion from remote
+++ * @twork: worker for posting the client req to tmel ctrl
+++ * @data: client data to be sent for the current request
+++ */
+++struct tmel {
+++	struct device *dev;
+++	struct mbox_controller ctrl;
+++	struct qmp_device *mdev;
+++	struct kvec pkt;
+++	struct tmel_ipc_pkt *ipc_pkt;
+++	dma_addr_t sram_dma_addr;
+++	wait_queue_head_t waitq;
+++	bool rx_done;
+++	struct work_struct twork;
+++	void *data;
+++};
+++
+++struct tmel_msg_param_type_buf_in {
+++	u32 buf;
+++	u32 buf_len;
+++};
+++
+++struct tmel_secboot_sec_auth_req {
+++	u32 sw_id;
+++	struct tmel_msg_param_type_buf_in elf_buf;
+++	struct tmel_msg_param_type_buf_in region_list;
+++	u32 relocate;
+++};
+++
+++struct tmel_secboot_sec_auth_resp {
+++	u32 first_seg_addr;
+++	u32 first_seg_len;
+++	u32 entry_addr;
+++	u32 extended_error;
+++	u32 status;
+++};
+++
+++struct tmel_secboot_sec_auth {
+++	struct tmel_secboot_sec_auth_req req;
+++	struct tmel_secboot_sec_auth_resp resp;
+++};
+++
+++struct tmel_secboot_sec {
+++	struct device *dev;
+++	void *elf_buf;
+++	struct tmel_secboot_sec_auth msg;
+++};
+++
+++struct tmel_secboot_teardown_req {
+++	u32 sw_id;
+++	u32 secondary_sw_id;
+++};
+++
+++struct tmel_secboot_teardown_resp {
+++	u32 status;
+++};
+++
+++struct tmel_secboot_teardown {
+++	struct tmel_secboot_teardown_req req;
+++	struct tmel_secboot_teardown_resp resp;
+++};
+++
+++/**
+++ * tmel_qmp_send_irq() - send an irq to a remote entity as an event signal.
+++ * @mdev: Which remote entity that should receive the irq.
+++ */
+++static inline void tmel_qmp_send_irq(struct qmp_device *mdev)
+++{
+++	writel(mdev->mcore.val, mdev->mcore_desc);
+++	/* Ensure desc update is visible before IPC */
+++	wmb();
+++
+++	dev_dbg(mdev->dev, "%s: mcore 0x%x ucore 0x%x", __func__,
+++		mdev->mcore.val, mdev->ucore.val);
+++
+++	mbox_send_message(mdev->mbox_chan, NULL);
+++	mbox_client_txdone(mdev->mbox_chan, 0);
+++}
+++
+++/**
+++ * tmel_qmp_send_data() - Send the data to remote and notify.
+++ * @mdev: qmp_device to send the data to.
+++ * @data: Data to be sent to remote processor, should be in the format of
+++ *	  a kvec.
+++ *
+++ * Copy the data to the channel's mailbox and notify remote subsystem of new
+++ * data. This function will return an error if the previous message sent has
+++ * not been read.
+++ */
+++static inline int tmel_qmp_send_data(struct qmp_device *mdev, void *data)
+++{
+++	struct kvec *pkt = (struct kvec *)data;
+++	void __iomem *addr;
+++	unsigned long flags;
+++
+++	if (pkt->iov_len > QMP_MAX_PKT_SIZE) {
+++		dev_err(mdev->dev, "Unsupported packet size");
+++		return -EINVAL;
+++	}
+++
+++	if (atomic_read(&mdev->tx_sent))
+++		return -EAGAIN;
+++
+++	dev_dbg(mdev->dev, "%s: mcore 0x%x ucore 0x%x", __func__,
+++		mdev->mcore.val, mdev->ucore.val);
+++
+++	addr = mdev->mcore_desc + QMP_CTRL_DATA_SIZE;
+++	memcpy_toio(addr, pkt->iov_base, pkt->iov_len);
+++
+++	mdev->mcore.bits.frag_size = pkt->iov_len;
+++	mdev->mcore.bits.rem_frag_count = 0;
+++
+++	dev_dbg(mdev->dev, "Copied buffer to mbox, sz: %d",
+++		mdev->mcore.bits.frag_size);
+++
+++	atomic_set(&mdev->tx_sent, 1);
+++
+++	spin_lock_irqsave(&mdev->tx_lock, flags);
+++	mdev->mcore.bits.tx = !(mdev->mcore.bits.tx);
+++	tmel_qmp_send_irq(mdev);
+++	spin_unlock_irqrestore(&mdev->tx_lock, flags);
+++
+++	return 0;
+++}
+++
+++/**
+++ * tmel_qmp_notify_client() - Notify the tmel client about remote data.
+++ * @tdev: tmel device to notify.
+++ * @message: response pkt from remote processor, should be in format of kvec.
+++ *
+++ * Wakeup the clients after receiving data from the remote.
+++ */
+++static inline void tmel_qmp_notify_client(struct tmel *tdev, void *message)
+++{
+++	struct kvec *pkt = NULL;
+++
+++	if (!message) {
+++		dev_err(tdev->dev, "spurious message received\n");
+++		goto notify_fail;
+++	}
+++
+++	if (tdev->rx_done) {
+++		dev_err(tdev->dev, "tmel response pending\n");
+++		goto notify_fail;
+++	}
+++
+++	pkt = (struct kvec *)message;
+++	tdev->pkt.iov_len = pkt->iov_len;
+++	tdev->pkt.iov_base = pkt->iov_base;
+++	tdev->rx_done = true;
+++
+++notify_fail:
+++	wake_up_interruptible(&tdev->waitq);
+++}
+++
+++/**
+++ * tmel_qmp_recv_data() - Receive data and send ack.
+++ * @tdev: tmel device that received the notification.
+++ * @mbox_of: offset of mailbox after QMP Control data.
+++ *
+++ * Copies data from mailbox and passes to the client upon receiving data
+++ * available notification. Also acknowledges the read completion.
+++ */
+++static inline void tmel_qmp_recv_data(struct tmel *tdev, u32 mbox_of)
+++{
+++	struct qmp_device *mdev = tdev->mdev;
+++	void __iomem *addr;
+++	struct kvec *pkt;
+++
+++	addr = mdev->ucore_desc + mbox_of;
+++	pkt = &mdev->rx_pkt;
+++	pkt->iov_len = mdev->ucore.bits.frag_size;
+++
+++	memcpy_fromio(pkt->iov_base, addr, pkt->iov_len);
+++	mdev->mcore.bits.tx_ack = mdev->ucore.bits.tx;
+++	dev_dbg(mdev->dev, "%s: Send RX data to TMEL Client", __func__);
+++	tmel_qmp_notify_client(tdev, pkt);
+++
+++	mdev->mcore.bits.rx_done = !(mdev->mcore.bits.rx_done);
+++	tmel_qmp_send_irq(mdev);
+++}
+++
+++/**
+++ * tmel_qmp_clr_mcore_ch_state() - Clear the mcore state of a mailbox.
+++ * @mdev: mailbox device to be initialized.
+++ */
+++static inline void tmel_qmp_clr_mcore_ch_state(struct qmp_device *mdev)
+++{
+++	/* Clear all fields except link_state */
+++	mdev->mcore.bits.ch_state = 0;
+++	mdev->mcore.bits.ch_state_ack = 0;
+++	mdev->mcore.bits.tx =  0;
+++	mdev->mcore.bits.tx_ack =  0;
+++	mdev->mcore.bits.rx_done = 0;
+++	mdev->mcore.bits.rx_done_ack = 0;
+++	mdev->mcore.bits.frag_size = 0;
+++	mdev->mcore.bits.rem_frag_count = 0;
+++}
+++
+++/**
+++ * tmel_qmp_rx() - Handle incoming messages from remote processor.
+++ * @tdev: tmel device to send the event to.
+++ */
+++static inline void tmel_qmp_rx(struct tmel *tdev)
+++{
+++	struct qmp_device *mdev = tdev->mdev;
+++	unsigned long flags;
+++
+++	/* read remote_desc from mailbox register */
+++	mdev->ucore.val = readl(mdev->ucore_desc);
+++
+++	dev_dbg(mdev->dev, "%s: mcore 0x%x ucore 0x%x", __func__,
+++		mdev->mcore.val, mdev->ucore.val);
+++
+++	spin_lock_irqsave(&mdev->tx_lock, flags);
+++
+++	/* Check if remote link down */
+++	if (mdev->local_state >= LINK_CONNECTED &&
+++	    !(mdev->ucore.bits.link_state)) {
+++		mdev->local_state = LINK_NEGOTIATION;
+++		mdev->mcore.bits.link_state_ack = mdev->ucore.bits.link_state;
+++		tmel_qmp_send_irq(mdev);
+++		spin_unlock_irqrestore(&mdev->tx_lock, flags);
+++		return;
+++	}
+++
+++	switch (mdev->local_state) {
+++	case LINK_NEGOTIATION:
+++		if (!(mdev->mcore.bits.link_state) ||
+++		    !(mdev->ucore.bits.link_state)) {
+++			dev_err(mdev->dev, "rx irq:link down state\n");
+++			break;
+++		}
+++		tmel_qmp_clr_mcore_ch_state(mdev);
+++		mdev->mcore.bits.link_state_ack = mdev->ucore.bits.link_state;
+++		mdev->local_state = LINK_CONNECTED;
+++		complete_all(&mdev->link_complete);
+++		dev_dbg(mdev->dev, "Set to link connected");
+++		break;
+++	case LINK_CONNECTED:
+++		/* No need to handle until local opens */
+++		break;
+++	case LOCAL_CONNECTING:
+++		/* Ack to remote ch_state change */
+++		mdev->mcore.bits.ch_state_ack = mdev->ucore.bits.ch_state;
+++		mdev->local_state = CHANNEL_CONNECTED;
+++		complete_all(&mdev->ch_complete);
+++		dev_dbg(mdev->dev, "Set to channel connected");
+++		tmel_qmp_send_irq(mdev);
+++		break;
+++	case CHANNEL_CONNECTED:
+++		/* Check for remote channel down */
+++		if (!(mdev->ucore.bits.ch_state)) {
+++			mdev->local_state = LOCAL_CONNECTING;
+++			mdev->mcore.bits.ch_state_ack = mdev->ucore.bits.ch_state;
+++			dev_dbg(mdev->dev, "Remote Disconnect");
+++			tmel_qmp_send_irq(mdev);
+++		}
+++
+++		/* Check TX done */
+++		if (atomic_read(&mdev->tx_sent) &&
+++		    mdev->ucore.bits.rx_done != mdev->mcore.bits.rx_done_ack) {
+++			/* Ack to remote */
+++			mdev->mcore.bits.rx_done_ack = mdev->ucore.bits.rx_done;
+++			atomic_set(&mdev->tx_sent, 0);
+++			dev_dbg(mdev->dev, "TX flag cleared");
+++		}
+++
+++		/* Check if remote is Transmitting */
+++		if (!(mdev->ucore.bits.tx != mdev->mcore.bits.tx_ack))
+++			break;
+++		if (mdev->ucore.bits.frag_size == 0 ||
+++		    mdev->ucore.bits.frag_size > QMP_MAX_PKT_SIZE) {
+++			dev_err(mdev->dev, "Rx frag size error %d\n",
+++				mdev->ucore.bits.frag_size);
+++			break;
+++		}
+++		tmel_qmp_recv_data(tdev, QMP_CTRL_DATA_SIZE);
+++		break;
+++	case LOCAL_DISCONNECTING:
+++		if (!(mdev->mcore.bits.ch_state)) {
+++			tmel_qmp_clr_mcore_ch_state(mdev);
+++			mdev->local_state = LINK_CONNECTED;
+++			dev_dbg(mdev->dev, "Channel closed");
+++			reinit_completion(&mdev->ch_complete);
+++		}
+++
+++		break;
+++	default:
+++		dev_err(mdev->dev, "Local Channel State corrupted\n");
+++	}
+++	spin_unlock_irqrestore(&mdev->tx_lock, flags);
+++}
+++
+++/**
+++ * tmel_qmp_irq_handler() - Handle incoming messages from remote processor.
+++ * @irq: ipc interrupt from remote
+++ * @priv: ptr to the corresponding tmel device.
+++ */
+++static inline irqreturn_t tmel_qmp_irq_handler(int irq, void *priv)
+++{
+++	struct tmel *tdev = (struct tmel *)priv;
+++
+++	tmel_qmp_rx(tdev);
+++
+++	return IRQ_HANDLED;
+++}
+++
+++/**
+++ * tmel_prepare_msg() - copies the payload to the mbox destination
+++ * @tdev: the tmel device
+++ * @msg_uid: msg_type/action_id combo
+++ * @msg_buf: payload to be sent
+++ * @msg_size: size of the payload
+++ */
+++static inline int tmel_prepare_msg(struct tmel *tdev, u32 msg_uid,
+++				   void *msg_buf, size_t msg_size)
+++{
+++	struct tmel_ipc_pkt *ipc_pkt = tdev->ipc_pkt;
+++	struct ipc_header *msg_hdr = &ipc_pkt->msg_hdr;
+++	struct mbox_payload *mbox_payload = &ipc_pkt->payload.mbox_payload;
+++	struct sram_payload *sram_payload = &ipc_pkt->payload.sram_payload;
+++	int ret;
+++
+++	memset(ipc_pkt, 0, sizeof(struct tmel_ipc_pkt));
+++
+++	msg_hdr->msg_type = TMEL_MSG_UID_MSG_TYPE(msg_uid);
+++	msg_hdr->action_id = TMEL_MSG_UID_ACTION_ID(msg_uid);
+++
+++	dev_dbg(tdev->dev, "uid: %d, msg_size: %zu msg_type:%d, action_id:%d\n",
+++		msg_uid, msg_size, msg_hdr->msg_type, msg_hdr->action_id);
+++
+++	if (sizeof(struct ipc_header) + msg_size <= QMP_MBOX_IPC_PACKET_SIZE) {
+++		/* Mbox only */
+++		msg_hdr->ipc_type = IPC_MBOX_MEM;
+++		msg_hdr->msg_len = msg_size;
+++		memcpy((void *)mbox_payload, msg_buf, msg_size);
+++	} else if (msg_size <= QMP_SRAM_IPC_MAX_BUF_SIZE) {
+++		/* SRAM */
+++		msg_hdr->ipc_type = IPC_MBOX_SRAM;
+++		msg_hdr->msg_len = 8;
+++
+++		tdev->sram_dma_addr = dma_map_single(tdev->dev, msg_buf,
+++						     msg_size,
+++						     DMA_BIDIRECTIONAL);
+++		ret = dma_mapping_error(tdev->dev, tdev->sram_dma_addr);
+++		if (ret) {
+++			dev_err(tdev->dev, "SRAM DMA mapping error: %d\n", ret);
+++			return ret;
+++		}
+++
+++		sram_payload->payload_ptr = tdev->sram_dma_addr;
+++		sram_payload->payload_len = msg_size;
+++	} else {
+++		dev_err(tdev->dev, "Invalid payload length: %zu\n", msg_size);
+++		return -EINVAL;
+++	}
+++
+++	return 0;
+++}
+++
+++/**
+++ * tmel_unprepare_message() - Get the response data back for client
+++ * @tdev: the tmel device
+++ * @msg_buf: payload to be sent
+++ * @msg_size: size of the payload
+++ */
+++static inline void tmel_unprepare_message(struct tmel *tdev, void *msg_buf, size_t msg_size)
+++{
+++	struct tmel_ipc_pkt *ipc_pkt = (struct tmel_ipc_pkt *)tdev->pkt.iov_base;
+++	struct mbox_payload *mbox_payload = &ipc_pkt->payload.mbox_payload;
+++
+++	if (ipc_pkt->msg_hdr.ipc_type == IPC_MBOX_MEM) {
+++		memcpy(msg_buf, mbox_payload, msg_size);
+++	} else if (ipc_pkt->msg_hdr.ipc_type == IPC_MBOX_SRAM) {
+++		dma_unmap_single(tdev->dev, tdev->sram_dma_addr, msg_size, DMA_BIDIRECTIONAL);
+++		tdev->sram_dma_addr = 0;
+++	}
+++}
+++
+++static inline bool tmel_rx_done(struct tmel *tdev)
+++{
+++	return tdev->rx_done;
+++}
+++
+++/**
+++ * tmel_process_request() - process client msg and wait for response
+++ * @tdev: the tmel device
+++ * @msg_uid: msg_type/action_id combo
+++ * @msg_buf: payload to be sent
+++ * @msg_size: size of the payload
+++ */
+++static inline int tmel_process_request(struct tmel *tdev, u32 msg_uid,
+++				       void *msg_buf, size_t msg_size)
+++{
+++	struct qmp_device *mdev = tdev->mdev;
+++	struct tmel_ipc_pkt *resp_ipc_pkt;
+++	struct mbox_chan *chan;
+++	unsigned long jiffies;
+++	long time_left = 0;
+++	int ret = 0;
+++
+++	chan = &tdev->ctrl.chans[0];
+++
+++	if (!msg_buf || !msg_size) {
+++		dev_err(tdev->dev, "Invalid msg_buf or msg_size\n");
+++		return -EINVAL;
+++	}
+++
+++	tdev->rx_done = false;
+++
+++	ret = tmel_prepare_msg(tdev, msg_uid, msg_buf, msg_size);
+++	if (ret)
+++		return ret;
+++
+++	tdev->pkt.iov_len = sizeof(struct tmel_ipc_pkt);
+++	tdev->pkt.iov_base = (void *)tdev->ipc_pkt;
+++
+++	tmel_qmp_send_data(mdev, &tdev->pkt);
+++	jiffies = msecs_to_jiffies(QMP_SEND_TIMEOUT);
+++
+++	time_left = wait_event_interruptible_timeout(tdev->waitq,
+++						     tmel_rx_done(tdev),
+++						     jiffies);
+++
+++	if (!time_left) {
+++		dev_err(tdev->dev, "Request timed out\n");
+++		atomic_set(&mdev->tx_sent, 0);
+++		mbox_chan_txdone(chan, ret);
+++		return -ETIMEDOUT;
+++	}
+++
+++	if (tdev->pkt.iov_len != sizeof(struct tmel_ipc_pkt))
+++		return -EPROTO;
+++
+++	resp_ipc_pkt = (struct tmel_ipc_pkt *)tdev->pkt.iov_base;
+++	tmel_unprepare_message(tdev, msg_buf, msg_size);
+++	tdev->rx_done = false;
+++
+++	return resp_ipc_pkt->msg_hdr.response;
+++}
+++
+++/**
+++ * tmel_secboot_sec_free() - Release the dma alloc and kmalloc'ed memory
+++ * @ptr: Address of the tmel_secboot_sec wrapper for dma and kmalloc region.
+++ */
+++void tmel_secboot_sec_free(void *ptr)
+++{
+++	struct tmel_secboot_sec *smsg = ptr;
+++	void *elf_buf = smsg->elf_buf;
+++	dma_addr_t elf_buf_phys;
+++	u32 size;
+++
+++	elf_buf_phys = smsg->msg.req.elf_buf.buf;
+++	size = smsg->msg.req.elf_buf.buf_len;
+++	dma_free_coherent(smsg->dev, size, elf_buf, elf_buf_phys);
+++	kfree(smsg);
+++}
+++
+++/**
+++ * tmel_secboot_sec_auth() - authenticate the remote subsys image
+++ * @tdev: the tmel device
+++ * @sw_id: pas_id of the remote
+++ * @metadata: payload to be sent
+++ * @size: size of the payload
+++ */
+++static inline int tmel_secboot_sec_auth(struct tmel *tdev, u32 sw_id,
+++					void *metadata, size_t size)
+++{
+++	struct tmel_secboot_sec *smsg __free(tmel_secboot_sec_f) = NULL;
+++	struct device *dev = tdev->dev;
+++	dma_addr_t elf_buf_phys;
+++	void *elf_buf;
+++	int ret;
+++
+++	if (!dev || !metadata)
+++		return -EINVAL;
+++
+++	smsg = kzalloc(sizeof(*smsg), GFP_KERNEL);
+++
+++	elf_buf = dma_alloc_coherent(dev, size, &elf_buf_phys, GFP_KERNEL);
+++	if (!elf_buf)
+++		return -ENOMEM;
+++
+++	memcpy(elf_buf, metadata, size);
+++
+++	smsg->dev = dev;
+++	smsg->elf_buf = elf_buf;
+++
+++	smsg->msg.req.sw_id = sw_id;
+++	smsg->msg.req.elf_buf.buf = (u32)elf_buf_phys;
+++	smsg->msg.req.elf_buf.buf_len = (u32)size;
+++
+++	ret = tmel_process_request(tdev, TMEL_MSG_UID_SECBOOT_SEC_AUTH,
+++				   &smsg->msg,
+++				   sizeof(struct tmel_secboot_sec_auth));
+++	if (ret) {
+++		dev_err(dev, "Failed to send IPC: %d\n", ret);
+++	} else if (smsg->msg.resp.status) {
+++		dev_err(dev, "Failed with status: %d", smsg->msg.resp.status);
+++		ret = smsg->msg.resp.status ? -EINVAL : 0;
+++	} else if (smsg->msg.resp.extended_error) {
+++		dev_err(dev, "Failed with error: %d", smsg->msg.resp.extended_error);
+++		ret = smsg->msg.resp.extended_error ? -EINVAL : 0;
+++	}
+++
+++	return ret;
+++}
+++
+++/**
+++ * tmel_secboot_teardown() - teardown the remote subsys
+++ * @tdev: tmel device
+++ * @sw_id: pas_id of the remote
+++ * @secondary_sw_id: extra argument for the pas_id
+++ */
+++static inline int tmel_secboot_teardown(struct tmel *tdev, u32 sw_id,
+++					u32 secondary_sw_id)
+++{
+++	struct tmel_secboot_teardown msg = {0};
+++	struct device *dev = tdev->dev;
+++	int ret;
+++
+++	if (!dev)
+++		return -EINVAL;
+++
+++	msg.req.sw_id = sw_id;
+++	msg.req.secondary_sw_id = secondary_sw_id;
+++	msg.resp.status = TMEL_ERROR_GENERIC;
+++
+++	ret = tmel_process_request(tdev, TMEL_MSG_UID_SECBOOT_SS_TEAR_DOWN,
+++				   &msg, sizeof(msg));
+++	if (ret) {
+++		dev_err(dev, "Failed to send IPC: %d\n", ret);
+++	} else if (msg.resp.status) {
+++		dev_err(dev, "Failed with status: %d\n", msg.resp.status);
+++		ret = msg.resp.status ? -EINVAL : 0;
+++	}
+++
+++	return ret;
+++}
+++
+++static inline void tmel_qmp_send_work(struct work_struct *work)
+++{
+++	struct tmel *tdev = container_of(work, struct tmel, twork);
+++	struct tmel_qmp_msg *tmsg = tdev->data;
+++	struct tmel_sec_auth *smsg = tmsg->msg;
+++	struct mbox_chan *chan;
+++	int ret;
+++
+++	chan = &tdev->ctrl.chans[0];
+++
+++	switch (tmsg->msg_id) {
+++	case TMEL_MSG_UID_SECBOOT_SEC_AUTH:
+++		ret = tmel_secboot_sec_auth(tdev, smsg->pas_id, smsg->data, smsg->size);
+++		break;
+++	case TMEL_MSG_UID_SECBOOT_SS_TEAR_DOWN:
+++		ret = tmel_secboot_teardown(tdev, smsg->pas_id, 0);
+++		break;
+++	}
+++
+++	mbox_chan_txdone(chan, ret);
+++}
+++
+++/**
+++ * tmel_qmp_startup() - Start qmp mailbox channel for communication.
+++ * @chan: mailbox channel that is being opened.
+++ * Waits for remote subsystem to open channel if link is not
+++ * initiated or until timeout.
+++ */
+++static inline int tmel_qmp_startup(struct mbox_chan *chan)
+++{
+++	struct tmel *tdev = chan->con_priv;
+++	struct qmp_device *mdev = tdev->mdev;
+++	unsigned long flags;
+++	int ret;
+++
+++	/*
+++	 * Kick start the SM from the negotiation phase
+++	 * Rest of the link changes would follow when remote responds.
+++	 */
+++	spin_lock_irqsave(&mdev->tx_lock, flags);
+++	mdev->mcore.bits.link_state = 1;
+++	mdev->local_state = LINK_NEGOTIATION;
+++	spin_unlock_irqrestore(&mdev->tx_lock, flags);
+++
+++	mdev->rx_pkt.iov_base = devm_kcalloc(mdev->dev, 1, QMP_MAX_PKT_SIZE,
+++					     GFP_KERNEL);
+++	if (!mdev->rx_pkt.iov_base)
+++		return -ENOMEM;
+++
+++	tmel_qmp_send_irq(mdev);
+++
+++	ret = wait_for_completion_timeout(&mdev->link_complete,
+++					  msecs_to_jiffies(QMP_TOUT_MS));
+++	if (!ret)
+++		return -EAGAIN;
+++
+++	spin_lock_irqsave(&mdev->tx_lock, flags);
+++	if (mdev->local_state == LINK_CONNECTED) {
+++		mdev->mcore.bits.ch_state = 1;
+++		mdev->local_state = LOCAL_CONNECTING;
+++		dev_dbg(mdev->dev, "link complete, local connecting");
+++		tmel_qmp_send_irq(mdev);
+++	}
+++	spin_unlock_irqrestore(&mdev->tx_lock, flags);
+++
+++	ret = wait_for_completion_timeout(&mdev->ch_complete,
+++					  msecs_to_jiffies(QMP_TOUT_MS));
+++	if (!ret)
+++		return -ETIMEDOUT;
+++
+++	return 0;
+++}
+++
+++/**
+++ * tmel_qmp_shutdown() - Shutdown this mailbox channel.
+++ * @chan: mailbox channel to be shutdown.
+++ * Disconnect this mailbox channel so the client does not receive anymore
+++ * data and can reliquish control of the channel.
+++ */
+++static inline void tmel_qmp_shutdown(struct mbox_chan *chan)
+++{
+++	struct qmp_device *mdev = chan->con_priv;
+++	unsigned long flags;
+++
+++	spin_lock_irqsave(&mdev->tx_lock, flags);
+++	if (mdev->local_state != LINK_DISCONNECTED) {
+++		mdev->local_state = LOCAL_DISCONNECTING;
+++		mdev->mcore.bits.ch_state = 0;
+++		tmel_qmp_send_irq(mdev);
+++	}
+++	spin_unlock_irqrestore(&mdev->tx_lock, flags);
+++}
+++
+++static inline int tmel_qmp_send(struct mbox_chan *chan, void *data)
+++{
+++	struct tmel *tdev = chan->con_priv;
+++
+++	tdev->data = data;
+++	queue_work(system_wq, &tdev->twork);
+++
+++	return 0;
+++}
+++
+++static struct mbox_chan_ops tmel_qmp_ops = {
+++	.startup = tmel_qmp_startup,
+++	.shutdown = tmel_qmp_shutdown,
+++	.send_data = tmel_qmp_send,
+++};
+++
+++static inline struct tmel *tmel_init(struct platform_device *pdev)
+++{
+++	struct tmel *tdev;
+++	struct mbox_chan *chans;
+++
+++	tdev = devm_kcalloc(&pdev->dev, 1, sizeof(*tdev), GFP_KERNEL);
+++	if (!tdev)
+++		return ERR_PTR(-ENOMEM);
+++
+++	tdev->ipc_pkt = devm_kcalloc(&pdev->dev, 1, sizeof(struct tmel_ipc_pkt), GFP_KERNEL);
+++	if (!tdev->ipc_pkt)
+++		return ERR_PTR(-ENOMEM);
+++
+++	init_waitqueue_head(&tdev->waitq);
+++
+++	tdev->rx_done = false;
+++	tdev->dev = &pdev->dev;
+++	platform_set_drvdata(pdev, tdev);
+++
+++	chans = devm_kcalloc(&pdev->dev, QMP_NUM_CHANS, sizeof(*chans), GFP_KERNEL);
+++	if (!chans)
+++		return ERR_PTR(-ENOMEM);
+++
+++	tdev->ctrl.chans = chans;
+++	INIT_WORK(&tdev->twork, tmel_qmp_send_work);
+++
+++	return tdev;
+++}
+++
+++static inline struct qmp_device *qmp_init(struct platform_device *pdev)
+++{
+++	struct qmp_device *mdev;
+++
+++	mdev = devm_kcalloc(&pdev->dev, 1, sizeof(*mdev), GFP_KERNEL);
+++	if (!mdev)
+++		return ERR_PTR(-ENOMEM);
+++
+++	mdev->dev = &pdev->dev;
+++	mdev->mcore_desc = devm_platform_ioremap_resource(pdev, 0);
+++	if (IS_ERR(mdev->mcore_desc))
+++		return ERR_PTR(-EIO);
+++
+++	mdev->ucore_desc = mdev->mcore_desc + QMP_UCORE_DESC_OFFSET;
+++
+++	spin_lock_init(&mdev->tx_lock);
+++	mdev->local_state = LINK_DISCONNECTED;
+++	init_completion(&mdev->link_complete);
+++	init_completion(&mdev->ch_complete);
+++
+++	return mdev;
+++}
+++
+++static inline int qmp_mbox_client_init(struct qmp_device *mdev)
+++{
+++	int ret = 0;
+++
+++	mdev->mbox_client.dev = mdev->dev;
+++	mdev->mbox_client.knows_txdone = false;
+++	mdev->mbox_chan = mbox_request_channel(&mdev->mbox_client, 0);
+++	if (IS_ERR(mdev->mbox_chan))
+++		ret = PTR_ERR(mdev->mbox_chan);
+++
+++	return ret;
+++}
+++
+++static inline int tmel_mbox_ctrl_init(struct tmel *tdev)
+++{
+++	tdev->ctrl.dev = tdev->dev;
+++	tdev->ctrl.ops = &tmel_qmp_ops;
+++	tdev->ctrl.chans[0].con_priv = tdev;
+++	tdev->ctrl.num_chans = QMP_NUM_CHANS;
+++	tdev->ctrl.txdone_irq = true;
+++
+++	return devm_mbox_controller_register(tdev->dev, &tdev->ctrl);
+++}
+++
+++static inline int tmel_qmp_probe(struct platform_device *pdev)
+++{
+++	struct device_node *node = pdev->dev.of_node;
+++	struct qmp_device *mdev;
+++	struct tmel *tdev;
+++	int ret = 0;
+++
+++	tdev = tmel_init(pdev);
+++	if (IS_ERR(tdev))
+++		return dev_err_probe(tdev->dev, ret, "tmel device init failed\n");
+++
+++	mdev = qmp_init(pdev);
+++	if (IS_ERR(mdev))
+++		return dev_err_probe(tdev->dev, ret, "qmp device init failed\n");
+++
+++	tdev->mdev = mdev;
+++
+++	ret = qmp_mbox_client_init(mdev);
+++	if (ret)
+++		return dev_err_probe(mdev->dev, ret, "IPC chan missing, client init failed");
+++
+++	ret = tmel_mbox_ctrl_init(tdev);
+++	if (ret)
+++		return dev_err_probe(tdev->dev, ret, "failed to register mbox controller");
+++
+++	ret = platform_get_irq(pdev, 0);
+++	ret = devm_request_threaded_irq(tdev->dev, ret, NULL, tmel_qmp_irq_handler,
+++					IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+++					node->name, (void *)tdev);
+++	if (ret < 0)
+++		return dev_err_probe(tdev->dev, ret, "request threaded irq failed\n");
+++
+++	return ret;
+++}
+++
+++static const struct of_device_id tmel_qmp_dt_match[] = {
+++	{ .compatible = "qcom,ipq5424-tmel" },
+++	{},
+++};
+++
+++static struct platform_driver tmel_qmp_driver = {
+++	.driver = {
+++		.name = "tmel_qmp_mbox",
+++		.of_match_table = tmel_qmp_dt_match,
+++	},
+++	.probe = tmel_qmp_probe,
+++};
+++module_platform_driver(tmel_qmp_driver);
+++
+++MODULE_DESCRIPTION("QCOM TMEL QMP driver");
+++MODULE_LICENSE("GPL");
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-02-firmware-qcom_scm-ipq5332-add-support-to-pass-metada.patch b/target/linux/qualcommbe/patches-6.18/2000-02-firmware-qcom_scm-ipq5332-add-support-to-pass-metada.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..9024aa36451b0c2f79de3db8880ad1ef292e19cb
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-02-firmware-qcom_scm-ipq5332-add-support-to-pass-metada.patch
+@@ -0,0 +1,63 @@
++From: Manikanta Mylavarapu <manikanta.mylavarapu@oss.qualcomm.com>
++Subject: firmware: qcom_scm: ipq5332: add support to pass metadata size
++Date: Mon, 13 Jul 2026 12:02:17 +0530
++
++IPQ5332 security software running under trustzone requires metadata size.
++With new command support added in TrustZone that includes a size parameter,
++pass metadata size as well.
++
++Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
++Signed-off-by: Manikanta Mylavarapu <manikanta.mylavarapu@oss.qualcomm.com>
++Signed-off-by: Gokul Sriram Palanisamy <gokul.sriram.p@oss.qualcomm.com>
++Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
++Tested-by: Vignesh Viswanathan <vignesh.viswanathan@oss.qualcomm.com>
++Link: https://lore.kernel.org/r/20260713-rproc-v13-1-41011cbcda3e@oss.qualcomm.com
++Signed-off-by: Varadarajan Narayanan <varadarajan.narayanan@oss.qualcomm.com>
++---
++ drivers/firmware/qcom/qcom_scm.c | 17 +++++++++++++----
++ drivers/firmware/qcom/qcom_scm.h |  1 +
++ 2 files changed, 14 insertions(+), 4 deletions(-)
++
++--- a/drivers/firmware/qcom/qcom_scm.c
+++++ b/drivers/firmware/qcom/qcom_scm.c
++@@ -628,9 +628,6 @@ int qcom_scm_pas_init_image(u32 pas_id,
++ 	int ret;
++ 	struct qcom_scm_desc desc = {
++ 		.svc = QCOM_SCM_SVC_PIL,
++-		.cmd = QCOM_SCM_PIL_PAS_INIT_IMAGE,
++-		.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_VAL, QCOM_SCM_RW),
++-		.args[0] = pas_id,
++ 		.owner = ARM_SMCCC_OWNER_SIP,
++ 	};
++ 	struct qcom_scm_res res;
++@@ -662,7 +659,19 @@ int qcom_scm_pas_init_image(u32 pas_id,
++ 	if (ret)
++ 		goto disable_clk;
++ 
++-	desc.args[1] = mdata_phys;
+++	if (__qcom_scm_is_call_available(__scm->dev, QCOM_SCM_SVC_PIL,
+++					 QCOM_SCM_PIL_PAS_INIT_IMAGE_V2)) {
+++		desc.cmd = QCOM_SCM_PIL_PAS_INIT_IMAGE_V2;
+++		desc.arginfo = QCOM_SCM_ARGS(3, QCOM_SCM_VAL, QCOM_SCM_RW, QCOM_SCM_VAL);
+++		desc.args[0] = pas_id;
+++		desc.args[1] = mdata_phys;
+++		desc.args[2] = size;
+++	} else {
+++		desc.cmd = QCOM_SCM_PIL_PAS_INIT_IMAGE;
+++		desc.arginfo = QCOM_SCM_ARGS(2, QCOM_SCM_VAL, QCOM_SCM_RW);
+++		desc.args[0] = pas_id;
+++		desc.args[1] = mdata_phys;
+++	}
++ 
++ 	ret = qcom_scm_call(__scm->dev, &desc, &res);
++ 	qcom_scm_bw_disable();
++--- a/drivers/firmware/qcom/qcom_scm.h
+++++ b/drivers/firmware/qcom/qcom_scm.h
++@@ -105,6 +105,7 @@ int qcom_scm_shm_bridge_enable(struct de
++ #define QCOM_SCM_PIL_PAS_SHUTDOWN	0x06
++ #define QCOM_SCM_PIL_PAS_IS_SUPPORTED	0x07
++ #define QCOM_SCM_PIL_PAS_MSS_RESET	0x0a
+++#define QCOM_SCM_PIL_PAS_INIT_IMAGE_V2	0x1a
++ 
++ #define QCOM_SCM_SVC_IO			0x05
++ #define QCOM_SCM_IO_READ		0x01
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-03-remoteproc-qcom-add-hexagon-based-WCSS-secure-PIL-dr.patch b/target/linux/qualcommbe/patches-6.18/2000-03-remoteproc-qcom-add-hexagon-based-WCSS-secure-PIL-dr.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..42d5029c3cdd782c78fce35700914fca0e4583a5
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-03-remoteproc-qcom-add-hexagon-based-WCSS-secure-PIL-dr.patch
+@@ -0,0 +1,162 @@
++From: JiaY-shi <shi05275@163.com>
++Subject: [PATCH] remoteproc: qcom: retain secure WCSS lifecycle fixes
++
++The generic 830-03/04 patches now provide the secure WCSS driver and
++split firmware support. Keep the local v14 start/stop lifecycle, I/O
++access, reserved-memory mapping and probe cleanup fixes as an incremental
++patch instead of creating the driver again. Preserve the generic TME-L
++and split firmware paths.
++
++Signed-off-by: JiaY-shi <shi05275@163.com>
++---
++--- a/drivers/remoteproc/Kconfig
+++++ b/drivers/remoteproc/Kconfig
++@@ -260,6 +260,7 @@
++ 	depends on QCOM_SMEM
++ 	depends on RPMSG_QCOM_GLINK_SMEM || RPMSG_QCOM_GLINK_SMEM=n
++ 	depends on RPMSG_QCOM_GLINK || RPMSG_QCOM_GLINK=n
+++	depends on QCOM_AOSS_QMP || QCOM_AOSS_QMP=n
++ 	select QCOM_MDT_LOADER
++ 	select QCOM_PIL_INFO
++ 	select QCOM_Q6V5_COMMON
++--- a/drivers/remoteproc/qcom_q6v5_wcss_sec.c
+++++ b/drivers/remoteproc/qcom_q6v5_wcss_sec.c
++@@ -86,8 +86,14 @@
++ 	}
++ 
++ 	ret = qcom_q6v5_wait_for_start(&wcss->q6, Q6_WAIT_TIMEOUT);
++-	if (ret == -ETIMEDOUT)
+++	if (ret == -ETIMEDOUT) {
++ 		dev_err(dev, "start timed out\n");
+++		if (!wcss->desc->use_tmelcom)
+++			qcom_scm_pas_shutdown(wcss->desc->pasid);
+++		goto unprepare;
+++	}
+++
+++	return 0;
++ 
++ unprepare:
++ 	qcom_q6v5_unprepare(&wcss->q6);
++@@ -100,6 +106,10 @@
++ 	struct wcss_sec *wcss = rproc->priv;
++ 	struct device *dev = wcss->dev;
++ 	int ret;
+++
+++	ret = qcom_q6v5_request_stop(&wcss->q6, NULL);
+++	if (ret == -ETIMEDOUT)
+++		dev_err(dev, "timed out on wait\n");
++ 
++ 	if (wcss->desc->use_tmelcom) {
++ 		struct tmel_sec_auth tsa = {0};
++@@ -113,14 +123,13 @@
++ 	} else {
++ 		ret = qcom_scm_pas_shutdown(wcss->desc->pasid);
++ 		if (ret) {
++-			dev_err(dev, "not able to shutdown\n");
++-			return ret;
+++			dev_err(dev, "Failed to shutdown %d\n", ret);
++ 		}
++ 	}
++ 
++ 	qcom_q6v5_unprepare(&wcss->q6);
++ 
++-	return 0;
+++	return ret;
++ }
++ 
++ static void *wcss_sec_da_to_va(struct rproc *rproc, u64 da, size_t len,
++@@ -132,6 +141,9 @@
++ 	offset = da - wcss->mem_reloc;
++ 	if (offset < 0 || offset + len > wcss->mem_size)
++ 		return NULL;
+++
+++	if (is_iomem)
+++		*is_iomem = true;
++ 
++ 	return wcss->mem_region + offset;
++ }
++@@ -217,8 +229,8 @@
++ 		return;
++ 	}
++ 
++-	if (offset + size < segment->size) {
++-		memcpy(dest, segment->io_ptr + offset, size);
+++	if (offset + size <= segment->size) {
+++		memcpy_fromio(dest, segment->io_ptr + offset, size);
++ 	} else {
++ 		iounmap(segment->io_ptr);
++ 		segment->io_ptr = NULL;
++@@ -280,32 +292,23 @@
++ 
++ static int wcss_sec_alloc_memory_region(struct wcss_sec *wcss)
++ {
++-	struct reserved_mem *rmem = NULL;
++-	struct device_node *node;
++ 	struct device *dev = wcss->dev;
++-
++-	node = of_parse_phandle(dev->of_node, "memory-region", 0);
++-	if (!node) {
++-		dev_err(dev, "can't find phandle memory-region\n");
++-		return -EINVAL;
++-	}
++-
++-	rmem = of_reserved_mem_lookup(node);
++-	of_node_put(node);
++-
++-	if (!rmem) {
++-		dev_err(dev, "unable to acquire memory-region\n");
++-		return -EINVAL;
++-	}
++-
++-	wcss->mem_phys = rmem->base;
++-	wcss->mem_reloc = rmem->base;
++-	wcss->mem_size = rmem->size;
++-	wcss->mem_region = devm_ioremap_wc(dev, wcss->mem_phys, wcss->mem_size);
++-	if (!wcss->mem_region) {
++-		dev_err(dev, "unable to map memory region: %pa+%pa\n",
++-			&rmem->base, &rmem->size);
++-		return -ENOMEM;
+++	struct resource res;
+++	int ret;
+++
+++	ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
+++	if (ret) {
+++		dev_err(dev, "unable to acquire memory-region resource\n");
+++		return ret;
+++	}
+++
+++	wcss->mem_phys = res.start;
+++	wcss->mem_reloc = res.start;
+++	wcss->mem_size = resource_size(&res);
+++	wcss->mem_region = devm_ioremap_resource_wc(dev, &res);
+++	if (IS_ERR(wcss->mem_region)) {
+++		dev_err(dev, "unable to map memory region: %pR\n", &res);
+++		return PTR_ERR(wcss->mem_region);
++ 	}
++ 
++ 	return 0;
++@@ -363,7 +366,7 @@
++ 	qcom_add_glink_subdev(rproc, &wcss->glink_subdev, desc->ss_name);
++ 	qcom_add_ssr_subdev(rproc, &wcss->ssr_subdev, desc->ss_name);
++ 
++-	rproc->auto_boot = false;
+++	rproc->auto_boot = desc->auto_boot;
++ 	rproc->dump_conf = RPROC_COREDUMP_INLINE;
++ 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
++ 
++@@ -378,8 +381,13 @@
++ 	}
++ 
++ 	ret = devm_rproc_add(&pdev->dev, rproc);
++-	if (ret)
++-		return ret;
+++	if (ret) {
+++		mbox_free_channel(wcss->mbox_chan);
+++		qcom_remove_ssr_subdev(rproc, &wcss->ssr_subdev);
+++		qcom_remove_glink_subdev(rproc, &wcss->glink_subdev);
+++		qcom_q6v5_deinit(&wcss->q6);
+++		return ret;
+++	}
++ 
++ 	platform_set_drvdata(pdev, rproc);
++ 
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-04-remoteproc-qcom-q6v5-read-crash-reason-from-remote-smem.patch b/target/linux/qualcommbe/patches-6.18/2000-04-remoteproc-qcom-q6v5-read-crash-reason-from-remote-smem.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..83eabf705749aa441a236282b816ddee26beb4d2
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-04-remoteproc-qcom-q6v5-read-crash-reason-from-remote-smem.patch
+@@ -0,0 +1,168 @@
++From: JiaY-shi <shi05275@163.com>
++Date: Sat, 1 Aug 2026 23:40:00 +0800
++Subject: [PATCH] remoteproc: qcom: q6v5: read WCSS crash reason from remote SMEM
++
++WCSS stores its fatal and watchdog crash reason in the remote SMEM region
++for host 1. Reading the global region therefore loses the useful assertion
++text and only reports a crash without a message.
++
++Pass the crash-reason SMEM host through qcom_q6v5_init() and use it for
++both interrupt handlers. Keep all existing remote processors on the global
++SMEM lookup and select host 1 only for the secure WCSS driver.
++
++This follows Qualcomm's downstream WCSS crash-reason handling while making
++the host selection explicit at initialization.
++
++Signed-off-by: JiaY-shi <shi05275@163.com>
++---
++--- a/drivers/remoteproc/qcom_q6v5.c
+++++ b/drivers/remoteproc/qcom_q6v5.c
++@@ -100,7 +100,8 @@
++ 		return IRQ_HANDLED;
++ 	}
++ 
++-	msg = qcom_smem_get(QCOM_SMEM_HOST_ANY, q6v5->crash_reason, &len);
+++	msg = qcom_smem_get(q6v5->crash_reason_smem_host,
+++			    q6v5->crash_reason, &len);
++ 	if (!IS_ERR(msg) && len > 0 && msg[0])
++ 		dev_err(q6v5->dev, "watchdog received: %s\n", msg);
++ 	else
++@@ -121,7 +122,8 @@
++ 	if (!q6v5->running)
++ 		return IRQ_HANDLED;
++ 
++-	msg = qcom_smem_get(QCOM_SMEM_HOST_ANY, q6v5->crash_reason, &len);
+++	msg = qcom_smem_get(q6v5->crash_reason_smem_host,
+++			    q6v5->crash_reason, &len);
++ 	if (!IS_ERR(msg) && len > 0 && msg[0])
++ 		dev_err(q6v5->dev, "fatal error received: %s\n", msg);
++ 	else
++@@ -239,6 +241,7 @@
++  * @q6v5:	handle to be initialized
++  * @pdev:	platform_device reference for acquiring resources
++  * @rproc:	associated remoteproc instance
+++ * @crash_reason_smem_host: SMEM host containing the crash reason
++  * @crash_reason: SMEM id for crash reason string, or 0 if none
++  * @load_state: load state resource string
++  * @handover:	function to be called when proxy resources should be released
++@@ -246,13 +249,15 @@
++  * Return: 0 on success, negative errno on failure
++  */
++ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
++-		   struct rproc *rproc, int crash_reason, const char *load_state,
+++		   struct rproc *rproc, unsigned int crash_reason_smem_host,
+++		   int crash_reason, const char *load_state,
++ 		   void (*handover)(struct qcom_q6v5 *q6v5))
++ {
++ 	int ret;
++ 
++ 	q6v5->rproc = rproc;
++ 	q6v5->dev = &pdev->dev;
+++	q6v5->crash_reason_smem_host = crash_reason_smem_host;
++ 	q6v5->crash_reason = crash_reason;
++ 	q6v5->handover = handover;
++ 
++--- a/drivers/remoteproc/qcom_q6v5.h
+++++ b/drivers/remoteproc/qcom_q6v5.h
++@@ -34,6 +34,7 @@
++ 	struct completion start_done;
++ 	struct completion stop_done;
++ 
+++	unsigned int crash_reason_smem_host;
++ 	int crash_reason;
++ 
++ 	bool running;
++@@ -43,7 +44,8 @@
++ };
++ 
++ int qcom_q6v5_init(struct qcom_q6v5 *q6v5, struct platform_device *pdev,
++-		   struct rproc *rproc, int crash_reason, const char *load_state,
+++		   struct rproc *rproc, unsigned int crash_reason_smem_host,
+++		   int crash_reason, const char *load_state,
++ 		   void (*handover)(struct qcom_q6v5 *q6v5));
++ void qcom_q6v5_deinit(struct qcom_q6v5 *q6v5);
++ 
++--- a/drivers/remoteproc/qcom_q6v5_adsp.c
+++++ b/drivers/remoteproc/qcom_q6v5_adsp.c
++@@ -717,7 +717,8 @@
++ 	if (ret)
++ 		goto disable_pm;
++ 
++-	ret = qcom_q6v5_init(&adsp->q6v5, pdev, rproc, desc->crash_reason_smem,
+++	ret = qcom_q6v5_init(&adsp->q6v5, pdev, rproc, QCOM_SMEM_HOST_ANY,
+++			     desc->crash_reason_smem,
++ 			     desc->load_state, qcom_adsp_pil_handover);
++ 	if (ret)
++ 		goto disable_pm;
++--- a/drivers/remoteproc/qcom_q6v5_mss.c
+++++ b/drivers/remoteproc/qcom_q6v5_mss.c
++@@ -26,6 +26,7 @@
++ #include <linux/remoteproc.h>
++ #include <linux/reset.h>
++ #include <linux/soc/qcom/mdt_loader.h>
+++#include <linux/soc/qcom/smem.h>
++ #include <linux/iopoll.h>
++ #include <linux/slab.h>
++ 
++@@ -2164,7 +2165,8 @@
++ 	qproc->need_mem_protection = desc->need_mem_protection;
++ 	qproc->has_mba_logs = desc->has_mba_logs;
++ 
++-	ret = qcom_q6v5_init(&qproc->q6v5, pdev, rproc, MPSS_CRASH_REASON_SMEM, "modem",
+++	ret = qcom_q6v5_init(&qproc->q6v5, pdev, rproc, QCOM_SMEM_HOST_ANY,
+++			     MPSS_CRASH_REASON_SMEM, "modem",
++ 			     qcom_msa_handover);
++ 	if (ret)
++ 		goto detach_proxy_pds;
++--- a/drivers/remoteproc/qcom_q6v5_pas.c
+++++ b/drivers/remoteproc/qcom_q6v5_pas.c
++@@ -763,7 +763,8 @@
++ 		goto unassign_mem;
++ 	pas->proxy_pd_count = ret;
++ 
++-	ret = qcom_q6v5_init(&pas->q6v5, pdev, rproc, desc->crash_reason_smem,
+++	ret = qcom_q6v5_init(&pas->q6v5, pdev, rproc, QCOM_SMEM_HOST_ANY,
+++			     desc->crash_reason_smem,
++ 			     desc->load_state, qcom_pas_handover);
++ 	if (ret)
++ 		goto detach_proxy_pds;
++--- a/drivers/remoteproc/qcom_q6v5_wcss.c
+++++ b/drivers/remoteproc/qcom_q6v5_wcss.c
++@@ -18,6 +18,7 @@
++ #include <linux/regulator/consumer.h>
++ #include <linux/reset.h>
++ #include <linux/soc/qcom/mdt_loader.h>
+++#include <linux/soc/qcom/smem.h>
++ #include "qcom_common.h"
++ #include "qcom_pil_info.h"
++ #include "qcom_q6v5.h"
++@@ -1015,7 +1016,8 @@
++ 	if (ret)
++ 		return ret;
++ 
++-	ret = qcom_q6v5_init(&wcss->q6v5, pdev, rproc, desc->crash_reason_smem, NULL, NULL);
+++	ret = qcom_q6v5_init(&wcss->q6v5, pdev, rproc, QCOM_SMEM_HOST_ANY,
+++			     desc->crash_reason_smem, NULL, NULL);
++ 	if (ret)
++ 		return ret;
++ 
++--- a/drivers/remoteproc/qcom_q6v5_wcss_sec.c
+++++ b/drivers/remoteproc/qcom_q6v5_wcss_sec.c
++@@ -19,6 +19,7 @@
++ #include "qcom_pil_info.h"
++ 
++ #define WCSS_CRASH_REASON		421
+++#define WCSS_SMEM_HOST			1
++ 
++ #define WCSS_PAS_ID			0x6
++ #define MPD_WCSS_PAS_ID			0xd
++@@ -358,7 +359,9 @@
++ 		return dev_err_probe(&pdev->dev, PTR_ERR(int_clk),
++ 				     "Failed to get interconnect clock\n");
++ 
+++	/* WCSS writes its crash reason to the remote SMEM region. */
++ 	ret = qcom_q6v5_init(&wcss->q6, pdev, rproc,
+++			     WCSS_SMEM_HOST,
++ 			     WCSS_CRASH_REASON, NULL, NULL);
++ 	if (ret)
++ 		return ret;
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-05-remoteproc-qcom-wcss-refresh-userpd-bootargs.patch b/target/linux/qualcommbe/patches-6.18/2000-05-remoteproc-qcom-wcss-refresh-userpd-bootargs.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..293f8189a2ab50c1c1f63cdeffb685b88c7e47e9
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-05-remoteproc-qcom-wcss-refresh-userpd-bootargs.patch
+@@ -0,0 +1,266 @@
++From: JiaY-shi <shi05275@163.com>
++Date: Mon, 24 Aug 2026 12:30:00 +0800
++Subject: [PATCH] remoteproc: qcom: wcss: refresh UserPD bootargs on load
++
++IPQ5332 WLAN.WBE.1.6 RootPD consumes SMEM item 507 to discover the
++UserPD entry point and file-backed image range.  Preparing this item in
++ath12k only before the first rproc_boot leaves stale data across RootPD
++recovery and splits ownership of the RootPD ABI between two drivers.
++
++Follow the QSDK 6.6 lifecycle and rebuild the version 2 bootargs table in
++the secure WCSS remoteproc .load callback.  Parse the UserPD MDT before
++publishing the table, clear the entire SMEM item, and use file-backed size
++rather than the larger in-memory span expected by qcom_mdt_load().
++
++Signed-off-by: JiaY-shi <shi05275@163.com>
++---
++--- a/drivers/remoteproc/qcom_q6v5_wcss_sec.c
+++++ b/drivers/remoteproc/qcom_q6v5_wcss_sec.c
++@@ -6,13 +6,17 @@
++  * Copyright (c) 2024-2025 Qualcomm Innovation Center, Inc. All rights reserved.
++  */
++ #include <linux/clk.h>
+++#include <linux/elf.h>
+++#include <linux/firmware.h>
++ #include <linux/firmware/qcom/qcom_scm.h>
++ #include <linux/io.h>
++ #include <linux/mailbox_client.h>
++ #include <linux/mailbox/tmelcom-qmp.h>
++ #include <linux/of_reserved_mem.h>
++ #include <linux/platform_device.h>
+++#include <linux/slab.h>
++ #include <linux/soc/qcom/mdt_loader.h>
+++#include <linux/soc/qcom/smem.h>
++ 
++ #include "qcom_common.h"
++ #include "qcom_q6v5.h"
++@@ -20,6 +24,12 @@
++ 
++ #define WCSS_CRASH_REASON		421
++ #define WCSS_SMEM_HOST			1
+++
+++#define WCSS_BOOTARGS_SMEM_SIZE		4096
+++#define WCSS_BOOTARGS_VERSION		2
+++#define WCSS_USERPD_BOOTARGS_TYPE	2
+++#define WCSS_USERPD_FIRST_PID		2
+++#define WCSS_USERPD_MAX			16
++ 
++ #define WCSS_PAS_ID			0x6
++ #define MPD_WCSS_PAS_ID			0xd
++@@ -53,6 +63,23 @@
++ 	bool use_tmelcom;
++ };
++ 
+++struct wcss_bootargs_header {
+++	__le16 version;
+++	__le16 data_len;
+++} __packed;
+++
+++struct wcss_bootargs_tlv {
+++	u8 type;
+++	u8 length;
+++} __packed;
+++
+++struct wcss_userpd_bootargs {
+++	struct wcss_bootargs_tlv header;
+++	u8 pid;
+++	__le32 boot_addr;
+++	__le32 data_size;
+++} __packed;
+++
++ static int wcss_sec_start(struct rproc *rproc)
++ {
++ 	struct wcss_sec *wcss = rproc->priv;
++@@ -147,6 +174,109 @@
++ 		*is_iomem = true;
++ 
++ 	return wcss->mem_region + offset;
+++}
+++
+++static int wcss_sec_prepare_userpd_bootargs(struct rproc *rproc)
+++{
+++	struct wcss_sec *wcss = rproc->priv;
+++	struct wcss_bootargs_header *header;
+++	struct wcss_userpd_bootargs *entry;
+++	const struct elf32_hdr *ehdr;
+++	const struct firmware *fw;
+++	const char *fw_name;
+++	ssize_t image_size;
+++	size_t smem_size;
+++	void *bootargs;
+++	void *smem;
+++	u32 smem_id;
+++	int num_userpds;
+++	int i;
+++	int ret;
+++
+++	ret = of_property_read_u32(wcss->dev->of_node,
+++				   "qcom,bootargs_smem", &smem_id);
+++	if (ret)
+++		return 0;
+++
+++	num_userpds = of_property_count_strings(wcss->dev->of_node,
+++						 "upd-firmware-names");
+++	if (num_userpds <= 0 || num_userpds > WCSS_USERPD_MAX)
+++		return num_userpds < 0 ? num_userpds : -E2BIG;
+++
+++	bootargs = kzalloc(WCSS_BOOTARGS_SMEM_SIZE, GFP_KERNEL);
+++	if (!bootargs)
+++		return -ENOMEM;
+++
+++	header = bootargs;
+++	header->version = cpu_to_le16(WCSS_BOOTARGS_VERSION);
+++	header->data_len = cpu_to_le16(num_userpds * sizeof(*entry));
+++	entry = bootargs + sizeof(*header);
+++
+++	for (i = 0; i < num_userpds; i++, entry++) {
+++		ret = of_property_read_string_index(wcss->dev->of_node,
+++						    "upd-firmware-names", i,
+++						    &fw_name);
+++		if (ret)
+++			goto out_free;
+++
+++		ret = request_firmware(&fw, fw_name, wcss->dev);
+++		if (ret)
+++			goto out_free;
+++
+++		if (fw->size < sizeof(*ehdr)) {
+++			ret = -EINVAL;
+++			goto out_release;
+++		}
+++
+++		ehdr = (const struct elf32_hdr *)fw->data;
+++		if (memcmp(ehdr->e_ident, ELFMAG, SELFMAG) ||
+++		    ehdr->e_ident[EI_CLASS] != ELFCLASS32) {
+++			ret = -EINVAL;
+++			goto out_release;
+++		}
+++
+++		image_size = qcom_mdt_get_file_size(fw);
+++		if (image_size <= 0 || image_size > U32_MAX) {
+++			ret = image_size < 0 ? image_size : -EFBIG;
+++			goto out_release;
+++		}
+++
+++		entry->header.type = WCSS_USERPD_BOOTARGS_TYPE;
+++		entry->header.length = sizeof(*entry) - sizeof(entry->header);
+++		entry->pid = WCSS_USERPD_FIRST_PID + i;
+++		entry->boot_addr = cpu_to_le32(ehdr->e_entry);
+++		entry->data_size = cpu_to_le32(image_size);
+++		dev_info(wcss->dev,
+++			 "UserPD bootargs pid %u firmware %s addr 0x%x size 0x%x\n",
+++			 entry->pid, fw_name, ehdr->e_entry, (u32)image_size);
+++		release_firmware(fw);
+++	}
+++
+++	ret = qcom_smem_alloc(WCSS_SMEM_HOST, smem_id,
+++			      WCSS_BOOTARGS_SMEM_SIZE);
+++	if (ret && ret != -EEXIST)
+++		goto out_free;
+++
+++	smem = qcom_smem_get(WCSS_SMEM_HOST, smem_id, &smem_size);
+++	if (IS_ERR(smem)) {
+++		ret = PTR_ERR(smem);
+++		goto out_free;
+++	}
+++	if (smem_size < WCSS_BOOTARGS_SMEM_SIZE) {
+++		ret = -ENOSPC;
+++		goto out_free;
+++	}
+++
+++	memset_io(smem, 0, smem_size);
+++	memcpy_toio(smem, bootargs, WCSS_BOOTARGS_SMEM_SIZE);
+++	ret = 0;
+++	goto out_free;
+++
+++out_release:
+++	release_firmware(fw);
+++out_free:
+++	kfree(bootargs);
+++	return ret;
++ }
++ 
++ static int wcss_sec_load(struct rproc *rproc, const struct firmware *fw)
++@@ -152,6 +282,12 @@
++ 	const struct firmware *fw_hdl;
++ 	int i, ret;
++ 
+++	ret = wcss_sec_prepare_userpd_bootargs(rproc);
+++	if (ret) {
+++		dev_err(dev, "failed to prepare UserPD bootargs: %d\n", ret);
+++		return ret;
+++	}
+++
++ 	if (wcss->desc->use_tmelcom) {
++ 		wcss->metadata = qcom_mdt_read_metadata(fw, &wcss->metadata_len,
++ 							rproc->firmware, wcss->dev);
++--- a/drivers/soc/qcom/mdt_loader.c
+++++ b/drivers/soc/qcom/mdt_loader.c
++@@ -137,6 +137,45 @@
++ 	return min_addr < max_addr ? max_addr - min_addr : -EINVAL;
++ }
++ EXPORT_SYMBOL_GPL(qcom_mdt_get_size);
+++
+++/**
+++ * qcom_mdt_get_file_size() - acquire the file-backed MDT image span
+++ * @fw: firmware object for the MDT header
+++ *
+++ * Return: file-backed firmware span, or a negative errno on failure.
+++ */
+++ssize_t qcom_mdt_get_file_size(const struct firmware *fw)
+++{
+++	const struct elf32_phdr *phdrs;
+++	const struct elf32_phdr *phdr;
+++	const struct elf32_hdr *ehdr;
+++	phys_addr_t min_addr = PHYS_ADDR_MAX;
+++	phys_addr_t max_addr = 0;
+++	int i;
+++
+++	if (!mdt_header_valid(fw))
+++		return -EINVAL;
+++
+++	ehdr = (const struct elf32_hdr *)fw->data;
+++	phdrs = (const struct elf32_phdr *)(fw->data + ehdr->e_phoff);
+++
+++	for (i = 0; i < ehdr->e_phnum; i++) {
+++		phdr = &phdrs[i];
+++
+++		if (!mdt_phdr_loadable(phdr))
+++			continue;
+++
+++		if (phdr->p_paddr < min_addr)
+++			min_addr = phdr->p_paddr;
+++
+++		if (phdr->p_filesz &&
+++		    phdr->p_paddr + phdr->p_filesz > max_addr)
+++			max_addr = phdr->p_paddr + phdr->p_filesz;
+++	}
+++
+++	return min_addr < max_addr ? max_addr - min_addr : -EINVAL;
+++}
+++EXPORT_SYMBOL_GPL(qcom_mdt_get_file_size);
++ 
++ /**
++  * qcom_mdt_read_metadata() - read header and metadata from mdt or mbn
++--- a/include/linux/soc/qcom/mdt_loader.h
+++++ b/include/linux/soc/qcom/mdt_loader.h
++@@ -15,6 +15,7 @@
++ #if IS_ENABLED(CONFIG_QCOM_MDT_LOADER)
++ 
++ ssize_t qcom_mdt_get_size(const struct firmware *fw);
+++ssize_t qcom_mdt_get_file_size(const struct firmware *fw);
++ int qcom_mdt_pas_init(struct device *dev, const struct firmware *fw,
++ 		      const char *fw_name, int pas_id, phys_addr_t mem_phys,
++ 		      struct qcom_scm_pas_metadata *pas_metadata_ctx);
++@@ -33,6 +34,11 @@
++ #else /* !IS_ENABLED(CONFIG_QCOM_MDT_LOADER) */
++ 
++ static inline ssize_t qcom_mdt_get_size(const struct firmware *fw)
+++{
+++	return -ENODEV;
+++}
+++
+++static inline ssize_t qcom_mdt_get_file_size(const struct firmware *fw)
++ {
++ 	return -ENODEV;
++ }
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-06-remoteproc-qcom-q6v5-distinguish-crash-completions.patch b/target/linux/qualcommbe/patches-6.18/2000-06-remoteproc-qcom-q6v5-distinguish-crash-completions.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c4e92a8d0ea6cb9a5bb22fd23952c44d3859833
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-06-remoteproc-qcom-q6v5-distinguish-crash-completions.patch
+@@ -0,0 +1,154 @@
++From: JiaY-shi <shi05275@163.com>
++Date: Thu, 27 Aug 2026 20:10:00 +0800
++Subject: [PATCH] remoteproc: qcom: q6v5: distinguish crash completions
++
++When a Q6 crashes while its start or stop path is waiting for an IRQ, the
++remoteproc recovery worker cannot make progress until that wait times out.
++Qualcomm's multi-PD tree wakes all pending waiters from the fatal and
++watchdog handlers and records whether the corresponding completion came
++from a real ACK or from the crash path.
++
++Apply the same rule to the upstream q6v5 helper used by the IPQ5332 WCSS
++RootPD.  Preserve the helper's existing 0/-ETIMEDOUT contract so all of
++its PAS, ADSP, MSS and WCSS callers continue to treat a crash wake-up as a
++failed handshake.  Preserve a secure-PIL stop handshake error while still
++shutting the RootPD down.
++
++Signed-off-by: JiaY-shi <shi05275@163.com>
++---
++--- a/drivers/remoteproc/qcom_q6v5.c
+++++ b/drivers/remoteproc/qcom_q6v5.c
++@@ -61,6 +61,8 @@
++ 	reinit_completion(&q6v5->start_done);
++ 	reinit_completion(&q6v5->stop_done);
++ 
+++	WRITE_ONCE(q6v5->start_ack, false);
+++	WRITE_ONCE(q6v5->stop_ack, false);
++ 	q6v5->running = true;
++ 	q6v5->handover_issued = false;
++ 
++@@ -96,6 +98,7 @@
++ 
++ 	/* Sometimes the stop triggers a watchdog rather than a stop-ack */
++ 	if (!q6v5->running) {
+++		WRITE_ONCE(q6v5->stop_ack, true);
++ 		complete(&q6v5->stop_done);
++ 		return IRQ_HANDLED;
++ 	}
++@@ -108,6 +111,10 @@
++ 		dev_err(q6v5->dev, "watchdog without message\n");
++ 
++ 	q6v5->running = false;
+++
+++	/* Wake boot/shutdown so recovery does not wait for a timeout. */
+++	complete_all(&q6v5->start_done);
+++	complete_all(&q6v5->stop_done);
++ 	rproc_report_crash(q6v5->rproc, RPROC_WATCHDOG);
++ 
++ 	return IRQ_HANDLED;
++@@ -130,6 +137,10 @@
++ 		dev_err(q6v5->dev, "fatal error without message\n");
++ 
++ 	q6v5->running = false;
+++
+++	/* Wake boot/shutdown so recovery does not wait for a timeout. */
+++	complete_all(&q6v5->start_done);
+++	complete_all(&q6v5->stop_done);
++ 	rproc_report_crash(q6v5->rproc, RPROC_FATAL_ERROR);
++ 
++ 	return IRQ_HANDLED;
++@@ -139,6 +150,7 @@
++ {
++ 	struct qcom_q6v5 *q6v5 = data;
++ 
+++	WRITE_ONCE(q6v5->start_ack, true);
++ 	complete(&q6v5->start_done);
++ 
++ 	return IRQ_HANDLED;
++@@ -151,14 +163,19 @@
++  *
++  * qcom_q6v5_unprepare() should not be called when this function fails.
++  *
++- * Return: 0 on success, -ETIMEDOUT on timeout
+++ * Return: 0 on success, -ETIMEDOUT on timeout or when a crash woke the
+++ * waiter without a ready ACK
++  */
++ int qcom_q6v5_wait_for_start(struct qcom_q6v5 *q6v5, int timeout)
++ {
++ 	int ret;
++ 
++ 	ret = wait_for_completion_timeout(&q6v5->start_done, timeout);
++-	return !ret ? -ETIMEDOUT : 0;
+++	if (!ret)
+++		return -ETIMEDOUT;
+++
+++	return READ_ONCE(q6v5->start_ack) && READ_ONCE(q6v5->running) ?
+++		0 : -ETIMEDOUT;
++ }
++ EXPORT_SYMBOL_GPL(qcom_q6v5_wait_for_start);
++ 
++@@ -185,6 +201,7 @@
++ {
++ 	struct qcom_q6v5 *q6v5 = data;
++ 
+++	WRITE_ONCE(q6v5->stop_ack, true);
++ 	complete(&q6v5->stop_done);
++ 
++ 	return IRQ_HANDLED;
++@@ -202,6 +219,7 @@
++ 	int ret;
++ 
+++	WRITE_ONCE(q6v5->stop_ack, false);
++ 	q6v5->running = false;
++ 
++ 	/* Don't perform SMP2P dance if remote isn't running */
++ 	if (q6v5->rproc->state != RPROC_RUNNING || qcom_sysmon_shutdown_acked(sysmon))
++@@ -214,7 +232,10 @@
++ 
++ 	qcom_smem_state_update_bits(q6v5->state, BIT(q6v5->stop_bit), 0);
++ 
++-	return ret == 0 ? -ETIMEDOUT : 0;
+++	if (!ret)
+++		return -ETIMEDOUT;
+++
+++	return READ_ONCE(q6v5->stop_ack) ? 0 : -ETIMEDOUT;
++ }
++ EXPORT_SYMBOL_GPL(qcom_q6v5_request_stop);
++ 
++--- a/drivers/remoteproc/qcom_q6v5.h
+++++ b/drivers/remoteproc/qcom_q6v5.h
++@@ -34,6 +34,8 @@
++ 	struct completion start_done;
++ 	struct completion stop_done;
++ 
+++	bool start_ack;
+++	bool stop_ack;
++ 	unsigned int crash_reason_smem_host;
++ 	int crash_reason;
++ 
++--- a/drivers/remoteproc/qcom_q6v5_wcss_sec.c
+++++ b/drivers/remoteproc/qcom_q6v5_wcss_sec.c
++@@ -133,7 +133,7 @@
++ {
++ 	struct wcss_sec *wcss = rproc->priv;
++ 	struct device *dev = wcss->dev;
++-	int ret;
+++	int ret, shutdown_ret;
++ 
++ 	ret = qcom_q6v5_request_stop(&wcss->q6, NULL);
++ 	if (ret == -ETIMEDOUT)
++@@ -149,9 +149,11 @@
++ 
++ 		mbox_send_message(wcss->mbox_chan, (void *)&tqm);
++ 	} else {
++-		ret = qcom_scm_pas_shutdown(wcss->desc->pasid);
++-		if (ret) {
++-			dev_err(dev, "Failed to shutdown %d\n", ret);
+++		shutdown_ret = qcom_scm_pas_shutdown(wcss->desc->pasid);
+++		if (shutdown_ret) {
+++			dev_err(dev, "Failed to shutdown %d\n", shutdown_ret);
+++			if (!ret)
+++				ret = shutdown_ret;
++ 		}
++ 	}
++ 
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-07-arm64-dts-qcom-ipq5018-add-nodes-to-bring-up-q6.patch b/target/linux/qualcommbe/patches-6.18/2000-07-arm64-dts-qcom-ipq5018-add-nodes-to-bring-up-q6.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..ca22c301b284b2201e003eee11a3c35d4a79bcee
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-07-arm64-dts-qcom-ipq5018-add-nodes-to-bring-up-q6.patch
+@@ -0,0 +1,97 @@
++From: George Moussalem <george.moussalem@outlook.com>
++Subject: arm64: dts: qcom: ipq5018: add nodes to bring up q6
++Date: Mon, 13 Jul 2026 12:02:20 +0530
++
++Enable nodes required for q6 remoteproc bring up.
++
++Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
++Signed-off-by: George Moussalem <george.moussalem@outlook.com>
++[ Change 'qcom,smem-state-names' order to resolve dt-bindings-check error ]
++Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
++Tested-by: Vignesh Viswanathan <vignesh.viswanathan@oss.qualcomm.com>
++Link: https://lore.kernel.org/r/20260713-rproc-v13-4-41011cbcda3e@oss.qualcomm.com
++Signed-off-by: Varadarajan Narayanan <varadarajan.narayanan@oss.qualcomm.com>
++---
++ arch/arm64/boot/dts/qcom/ipq5018.dtsi | 64 +++++++++++++++++++++++++++
++ 1 file changed, 64 insertions(+)
++
++--- a/arch/arm64/boot/dts/qcom/ipq5018.dtsi
+++++ b/arch/arm64/boot/dts/qcom/ipq5018.dtsi
++@@ -158,6 +158,35 @@
++ 			reg = <0x0 0x4ac00000 0x0 0x200000>;
++ 			no-map;
++ 		};
+++
+++		q6_region: wcss@4b000000 {
+++			no-map;
+++			reg = <0x0 0x4b000000 0x0 0x1b00000>;
+++		};
+++	};
+++
+++	wcss: smp2p-wcss {
+++		compatible = "qcom,smp2p";
+++		qcom,smem = <435>, <428>;
+++
+++		interrupt-parent = <&intc>;
+++		interrupts = <GIC_SPI 177 IRQ_TYPE_EDGE_RISING>;
+++
+++		mboxes = <&apcs_glb 9>;
+++
+++		qcom,local-pid = <0>;
+++		qcom,remote-pid = <1>;
+++
+++		wcss_smp2p_out: master-kernel {
+++			qcom,entry-name = "master-kernel";
+++			#qcom,smem-state-cells = <1>;
+++		};
+++
+++		wcss_smp2p_in: slave-kernel {
+++			qcom,entry-name = "slave-kernel";
+++			interrupt-controller;
+++			#interrupt-cells = <2>;
+++		};
++ 	};
++ 
++ 	soc: soc@0 {
++@@ -717,6 +746,41 @@
++ 			};
++ 		};
++ 
+++		q6v5_wcss: remoteproc@cd00000 {
+++			compatible = "qcom,ipq5018-wcss-sec-pil";
+++			reg = <0x0cd00000 0x10000>;
+++			firmware-name = "ath11k/IPQ5018/hw1.0/q6_fw.mbn";
+++			interrupts-extended = <&intc GIC_SPI 291 IRQ_TYPE_EDGE_RISING>,
+++					      <&wcss_smp2p_in 0 IRQ_TYPE_NONE>,
+++					      <&wcss_smp2p_in 1 IRQ_TYPE_NONE>,
+++					      <&wcss_smp2p_in 2 IRQ_TYPE_NONE>,
+++					      <&wcss_smp2p_in 3 IRQ_TYPE_NONE>;
+++			interrupt-names = "wdog",
+++					  "fatal",
+++					  "ready",
+++					  "handover",
+++					  "stop-ack";
+++
+++			clocks = <&gcc GCC_SLEEP_CLK_SRC>,
+++				 <&gcc GCC_SYS_NOC_WCSS_AHB_CLK>;
+++			clock-names = "sleep",
+++				      "interconnect";
+++
+++			qcom,smem-states = <&wcss_smp2p_out 1>,
+++					   <&wcss_smp2p_out 0>;
+++			qcom,smem-state-names = "stop",
+++						"shutdown";
+++
+++			memory-region = <&q6_region>;
+++
+++			glink-edge {
+++				interrupts = <GIC_SPI 179 IRQ_TYPE_EDGE_RISING>;
+++				label = "rtr";
+++				qcom,remote-pid = <1>;
+++				mboxes = <&apcs_glb 8>;
+++			};
+++		};
+++
++ 		pcie1: pcie@80000000 {
++ 			compatible = "qcom,pcie-ipq5018";
++ 			reg = <0x80000000 0xf1d>,
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-08-arm64-dts-qcom-ipq5332-add-nodes-to-bring-up-q6.patch b/target/linux/qualcommbe/patches-6.18/2000-08-arm64-dts-qcom-ipq5332-add-nodes-to-bring-up-q6.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..40ae5973024244e6239abc9bafc8c4965a8ae74a
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-08-arm64-dts-qcom-ipq5332-add-nodes-to-bring-up-q6.patch
+@@ -0,0 +1,105 @@
++From: Manikanta Mylavarapu <manikanta.mylavarapu@oss.qualcomm.com>
++Subject: arm64: dts: qcom: ipq5332: add nodes to bring up q6
++Date: Mon, 13 Jul 2026 12:02:21 +0530
++
++Enable nodes required for q6 remoteproc bring up.
++
++Signed-off-by: Manikanta Mylavarapu <manikanta.mylavarapu@oss.qualcomm.com>
++Signed-off-by: Gokul Sriram Palanisamy <gokul.sriram.p@oss.qualcomm.com>
++Signed-off-by: George Moussalem <george.moussalem@outlook.com>
++Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
++Reviewed-by: Dmitry Baryshkov <dmitry.baryshkov@oss.qualcomm.com>
++Tested-by: Vignesh Viswanathan <vignesh.viswanathan@oss.qualcomm.com>
++Link: https://lore.kernel.org/r/20260713-rproc-v13-5-41011cbcda3e@oss.qualcomm.com
++Signed-off-by: Varadarajan Narayanan <varadarajan.narayanan@oss.qualcomm.com>
++---
++ arch/arm64/boot/dts/qcom/ipq5332.dtsi | 64 ++++++++++++++++++++++++++-
++ 1 file changed, 63 insertions(+), 1 deletion(-)
++
++--- a/arch/arm64/boot/dts/qcom/ipq5332.dtsi
+++++ b/arch/arm64/boot/dts/qcom/ipq5332.dtsi
++@@ -2,7 +2,7 @@
++ /*
++  * IPQ5332 device tree source
++  *
++- * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+++ * Copyright (c) 2022-2025 Qualcomm Innovation Center, Inc. All rights reserved.
++  */
++ 
++ #include <dt-bindings/clock/qcom,apss-ipq.h>
++@@ -159,6 +159,35 @@
++ 
++ 			hwlocks = <&tcsr_mutex 3>;
++ 		};
+++
+++		q6_region: wcss@4a900000 {
+++			reg = <0x0 0x4a900000 0x0 0x2b00000>;
+++			no-map;
+++		};
+++	};
+++
+++	wcss: smp2p-wcss {
+++		compatible = "qcom,smp2p";
+++		qcom,smem = <435>, <428>;
+++
+++		interrupt-parent = <&intc>;
+++		interrupts = <GIC_SPI 418 IRQ_TYPE_EDGE_RISING>;
+++
+++		mboxes = <&apcs_glb 9>;
+++
+++		qcom,local-pid = <0>;
+++		qcom,remote-pid = <1>;
+++
+++		smp2p_wcss_out: master-kernel {
+++			qcom,entry-name = "master-kernel";
+++			#qcom,smem-state-cells = <1>;
+++		};
+++
+++		smp2p_wcss_in: slave-kernel {
+++			qcom,entry-name = "slave-kernel";
+++			interrupt-controller;
+++			#interrupt-cells = <2>;
+++		};
++ 	};
++ 
++ 	soc@0 {
++@@ -881,6 +910,39 @@
++ 			};
++ 		};
++ 
+++		q6v5_wcss: remoteproc@d100000 {
+++			compatible = "qcom,ipq5332-wcss-sec-pil";
+++			reg = <0x0d100000 0x10000>;
+++			firmware-name = "ath12k/IPQ5332/hw1.0/q6_fw0.mbn";
+++			interrupts-extended = <&intc GIC_SPI 421 IRQ_TYPE_EDGE_RISING>,
+++					      <&smp2p_wcss_in 0 IRQ_TYPE_NONE>,
+++					      <&smp2p_wcss_in 1 IRQ_TYPE_NONE>,
+++					      <&smp2p_wcss_in 2 IRQ_TYPE_NONE>,
+++					      <&smp2p_wcss_in 3 IRQ_TYPE_NONE>;
+++			interrupt-names = "wdog",
+++					  "fatal",
+++					  "ready",
+++					  "handover",
+++					  "stop-ack";
+++
+++			clocks = <&gcc GCC_IM_SLEEP_CLK>;
+++			clock-names = "sleep";
+++
+++			qcom,smem-states = <&smp2p_wcss_out 1>,
+++					   <&smp2p_wcss_out 0>;
+++			qcom,smem-state-names = "stop",
+++						"shutdown";
+++
+++			memory-region = <&q6_region>;
+++
+++			glink-edge {
+++				interrupts = <GIC_SPI 417 IRQ_TYPE_EDGE_RISING>;
+++				label = "rtr";
+++				qcom,remote-pid = <1>;
+++				mboxes = <&apcs_glb 8>;
+++			};
+++		};
+++
++ 		pcie1: pcie@18000000 {
++ 			compatible = "qcom,pcie-ipq5332", "qcom,pcie-ipq9574";
++ 			reg = <0x18000000 0xf1c>,
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-10-dt-bindings-clock-qcom-Add-CMN-PLL-support-for-IPQ53.patch b/target/linux/qualcommbe/patches-6.18/2000-10-dt-bindings-clock-qcom-Add-CMN-PLL-support-for-IPQ53.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..283b9f6b8c645a9d7e3fee3a25e7fa7765a4e98c
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-10-dt-bindings-clock-qcom-Add-CMN-PLL-support-for-IPQ53.patch
+@@ -0,0 +1,52 @@
++From daa0d5ebf197b482ad93fe368a5dc7a36e389245 Mon Sep 17 00:00:00 2001
++From: Luo Jie <jie.luo@oss.qualcomm.com>
++Date: Tue, 6 Jan 2026 21:35:11 -0800
++Subject: [PATCH 2015/2034] dt-bindings: clock: qcom: Add CMN PLL support for
++ IPQ5332 SoC
++
++Add device tree bindings for the CMN PLL block in IPQ5332 SoC, which shares
++similarities with IPQ9574 but has different output clock frequencies.
++
++Add a new header file to export CMN PLL output clock specifiers for IPQ5332
++SoC.
++
++Acked-by: Krzysztof Kozlowski <krzysztof.kozlowski@oss.qualcomm.com>
++Signed-off-by: Luo Jie <jie.luo@oss.qualcomm.com>
++---
++ .../bindings/clock/qcom,ipq9574-cmn-pll.yaml  |  1 +
++ .../dt-bindings/clock/qcom,ipq5332-cmn-pll.h  | 19 +++++++++++++++++++
++ 2 files changed, 20 insertions(+)
++ create mode 100644 include/dt-bindings/clock/qcom,ipq5332-cmn-pll.h
++
++--- a/Documentation/devicetree/bindings/clock/qcom,ipq9574-cmn-pll.yaml
+++++ b/Documentation/devicetree/bindings/clock/qcom,ipq9574-cmn-pll.yaml
++@@ -25,6 +25,7 @@ properties:
++   compatible:
++     enum:
++       - qcom,ipq5018-cmn-pll
+++      - qcom,ipq5332-cmn-pll
++       - qcom,ipq5424-cmn-pll
++       - qcom,ipq9574-cmn-pll
++ 
++--- /dev/null
+++++ b/include/dt-bindings/clock/qcom,ipq5332-cmn-pll.h
++@@ -0,0 +1,19 @@
+++/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
+++/*
+++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
+++ */
+++
+++#ifndef _DT_BINDINGS_CLK_QCOM_IPQ5332_CMN_PLL_H
+++#define _DT_BINDINGS_CLK_QCOM_IPQ5332_CMN_PLL_H
+++
+++/* CMN PLL core clock. */
+++#define IPQ5332_CMN_PLL_CLK			0
+++
+++/* The output clocks from CMN PLL of IPQ5332. */
+++#define IPQ5332_XO_24MHZ_CLK			1
+++#define IPQ5332_SLEEP_32KHZ_CLK			2
+++#define IPQ5332_PCS_31P25MHZ_CLK		3
+++#define IPQ5332_NSS_300MHZ_CLK			4
+++#define IPQ5332_PPE_200MHZ_CLK			5
+++#define IPQ5332_ETH_50MHZ_CLK			6
+++#endif
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-11-clk-qcom-cmnpll-Add-IPQ5332-SoC-support.patch b/target/linux/qualcommbe/patches-6.18/2000-11-clk-qcom-cmnpll-Add-IPQ5332-SoC-support.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..35e97ca72bb378eed401878846d0d11ba3ceb570
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-11-clk-qcom-cmnpll-Add-IPQ5332-SoC-support.patch
+@@ -0,0 +1,72 @@
++From 5a530992faaa219956c1004c9dc00c359d7ace1e Mon Sep 17 00:00:00 2001
++From: Luo Jie <jie.luo@oss.qualcomm.com>
++Date: Tue, 6 Jan 2026 21:35:12 -0800
++Subject: [PATCH 2016/2034] clk: qcom: cmnpll: Add IPQ5332 SoC support
++
++The CMN PLL in IPQ5332 SoC produces different output clocks when compared
++to IPQ9574. While most clock outputs match IPQ9574, the ethernet PHY/switch
++(50 Mhz) and PPE clocks (200 Mhz) in IPQ5332 are different.
++
++Add IPQ5332-specific clock definitions and of_device_id entry.
++
++Signed-off-by: Luo Jie <jie.luo@oss.qualcomm.com>
++Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
++---
++ drivers/clk/qcom/ipq-cmn-pll.c | 19 ++++++++++++++++++-
++ 1 file changed, 18 insertions(+), 1 deletion(-)
++
++--- a/drivers/clk/qcom/ipq-cmn-pll.c
+++++ b/drivers/clk/qcom/ipq-cmn-pll.c
++@@ -1,6 +1,6 @@
++ // SPDX-License-Identifier: GPL-2.0-only
++ /*
++- * Copyright (c) 2024-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++  */
++ 
++ /*
++@@ -20,6 +20,11 @@
++  * and an output clock to NSS (network subsystem) at 300 MHZ. The other output
++  * clocks from CMN PLL on IPQ5424 are the same as IPQ9574.
++  *
+++ * On the IPQ5332 SoC, the CMN PLL provides a single 50 MHZ clock output to
+++ * the Ethernet PHY (or switch) via the UNIPHY (PCS). It also supplies a 200
+++ * MHZ clock to the PPE. The remaining fixed-rate clocks to the GCC and PCS
+++ * are the same as those in the IPQ9574 SoC.
+++ *
++  *               +---------+
++  *               |   GCC   |
++  *               +--+---+--+
++@@ -51,6 +56,7 @@
++ 
++ #include <dt-bindings/clock/qcom,ipq-cmn-pll.h>
++ #include <dt-bindings/clock/qcom,ipq5018-cmn-pll.h>
+++#include <dt-bindings/clock/qcom,ipq5332-cmn-pll.h>
++ #include <dt-bindings/clock/qcom,ipq5424-cmn-pll.h>
++ 
++ #define CMN_PLL_REFCLK_SRC_SELECTION		0x28
++@@ -117,6 +123,16 @@ static const struct cmn_pll_fixed_output
++ 	{ /* Sentinel */ }
++ };
++ 
+++static const struct cmn_pll_fixed_output_clk ipq5332_output_clks[] = {
+++	CLK_PLL_OUTPUT(IPQ5332_XO_24MHZ_CLK, "xo-24mhz", 24000000UL),
+++	CLK_PLL_OUTPUT(IPQ5332_SLEEP_32KHZ_CLK, "sleep-32khz", 32000UL),
+++	CLK_PLL_OUTPUT(IPQ5332_PCS_31P25MHZ_CLK, "pcs-31p25mhz", 31250000UL),
+++	CLK_PLL_OUTPUT(IPQ5332_NSS_300MHZ_CLK, "nss-300mhz", 300000000UL),
+++	CLK_PLL_OUTPUT(IPQ5332_PPE_200MHZ_CLK, "ppe-200mhz", 200000000UL),
+++	CLK_PLL_OUTPUT(IPQ5332_ETH_50MHZ_CLK, "eth-50mhz", 50000000UL),
+++	{ /* Sentinel */ }
+++};
+++
++ static const struct cmn_pll_fixed_output_clk ipq5424_output_clks[] = {
++ 	CLK_PLL_OUTPUT(IPQ5424_XO_24MHZ_CLK, "xo-24mhz", 24000000UL),
++ 	CLK_PLL_OUTPUT(IPQ5424_SLEEP_32KHZ_CLK, "sleep-32khz", 32000UL),
++@@ -454,6 +470,7 @@ static const struct dev_pm_ops ipq_cmn_p
++ 
++ static const struct of_device_id ipq_cmn_pll_clk_ids[] = {
++ 	{ .compatible = "qcom,ipq5018-cmn-pll", .data = &ipq5018_output_clks },
+++	{ .compatible = "qcom,ipq5332-cmn-pll", .data = &ipq5332_output_clks },
++ 	{ .compatible = "qcom,ipq5424-cmn-pll", .data = &ipq5424_output_clks },
++ 	{ .compatible = "qcom,ipq9574-cmn-pll", .data = &ipq9574_output_clks },
++ 	{ }
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-12-arm64-dts-ipq5332-Add-CMN-PLL-node-for-networking-ha.patch b/target/linux/qualcommbe/patches-6.18/2000-12-arm64-dts-ipq5332-Add-CMN-PLL-node-for-networking-ha.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..57d4b201b4a030d369094eec7d15fa3ccc1e94e5
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-12-arm64-dts-ipq5332-Add-CMN-PLL-node-for-networking-ha.patch
+@@ -0,0 +1,123 @@
++From 243cf94b46e9c7962ba2818d678aea9a5a6e84cc Mon Sep 17 00:00:00 2001
++From: Luo Jie <jie.luo@oss.qualcomm.com>
++Date: Tue, 6 Jan 2026 21:35:13 -0800
++Subject: [PATCH 2017/2034] arm64: dts: ipq5332: Add CMN PLL node for
++ networking hardware
++
++Add the CMN PLL node required for networking hardware operation on IPQ5332.
++The CMN PLL core runs at 6 GHz on this platform, differing from others like
++IPQ9574.
++
++Configure the reference clock path where XO (48 MHz or 96 MHz) routes
++through the WiFi block's multiplier/divider to provide a stable 48 MHz
++reference to the CMN PLL.
++.XO (48 MHZ or 96 MHZ)-->WiFi (multiplier/divider)--> 48 MHZ to CMN PLL.
++
++Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
++Signed-off-by: Luo Jie <jie.luo@oss.qualcomm.com>
++---
++ .../boot/dts/qcom/ipq5332-rdp-common.dtsi     | 17 ++++++++++-
++ arch/arm64/boot/dts/qcom/ipq5332.dtsi         | 28 ++++++++++++++++++-
++ 2 files changed, 43 insertions(+), 2 deletions(-)
++
++--- a/arch/arm64/boot/dts/qcom/ipq5332-rdp-common.dtsi
+++++ b/arch/arm64/boot/dts/qcom/ipq5332-rdp-common.dtsi
++@@ -2,7 +2,7 @@
++ /*
++  * IPQ5332 RDP board common device tree source
++  *
++- * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++  */
++ 
++ /dts-v1/;
++@@ -55,6 +55,17 @@
++ 	status = "okay";
++ };
++ 
+++/*
+++ * The bootstrap pins for the board select the XO clock frequency that
+++ * supports 48 MHZ or 96 MHZ. This setting automatically enables the
+++ * right dividers, to ensure the reference clock output from WiFi to
+++ * the CMN PLL is 48 MHZ.
+++ */
+++&ref_48mhz_clk {
+++	clock-div = <1>;
+++	clock-mult = <1>;
+++};
+++
++ &sleep_clk {
++ 	clock-frequency = <32000>;
++ };
++@@ -63,6 +74,10 @@
++ 	clock-frequency = <24000000>;
++ };
++ 
+++&xo_clk {
+++	clock-frequency = <48000000>;
+++};
+++
++ /* PINCTRL */
++ &tlmm {
++ 	gpio_keys_default: gpio-keys-default-state {
++--- a/arch/arm64/boot/dts/qcom/ipq5332.dtsi
+++++ b/arch/arm64/boot/dts/qcom/ipq5332.dtsi
++@@ -2,10 +2,11 @@
++ /*
++  * IPQ5332 device tree source
++  *
++- * Copyright (c) 2022-2025 Qualcomm Innovation Center, Inc. All rights reserved.
+++ * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
++  */
++ 
++ #include <dt-bindings/clock/qcom,apss-ipq.h>
+++#include <dt-bindings/clock/qcom,ipq5332-cmn-pll.h>
++ #include <dt-bindings/clock/qcom,ipq5332-gcc.h>
++ #include <dt-bindings/clock/qcom,ipq5332-nsscc.h>
++ #include <dt-bindings/interconnect/qcom,ipq5332.h>
++@@ -17,6 +18,12 @@
++ 	#size-cells = <2>;
++ 
++ 	clocks {
+++		ref_48mhz_clk: ref-48mhz-clk {
+++			compatible = "fixed-factor-clock";
+++			clocks = <&xo_clk>;
+++			#clock-cells = <0>;
+++		};
+++
++ 		cmn_pll_nss_200m_clk: cmn-pll-nss-200m-clk {
++ 			compatible = "fixed-clock";
++ 			clock-frequency = <200000000>;
++@@ -38,6 +45,11 @@
++ 			compatible = "fixed-clock";
++ 			#clock-cells = <0>;
++ 		};
+++
+++		xo_clk: xo-clk {
+++			compatible = "fixed-clock";
+++			#clock-cells = <0>;
+++		};
++ 	};
++ 
++ 	cpus {
++@@ -209,6 +221,20 @@
++ 			status = "disabled";
++ 		};
++ 
+++		cmn_pll: clock-controller@9b000 {
+++			compatible = "qcom,ipq5332-cmn-pll";
+++			reg = <0x0009b000 0x800>;
+++			clocks = <&ref_48mhz_clk>,
+++				 <&gcc GCC_CMN_12GPLL_AHB_CLK>,
+++				 <&gcc GCC_CMN_12GPLL_SYS_CLK>;
+++			clock-names = "ref",
+++				      "ahb",
+++				      "sys";
+++			#clock-cells = <1>;
+++			assigned-clocks = <&cmn_pll IPQ5332_CMN_PLL_CLK>;
+++			assigned-clock-rates-u64 = /bits/ 64 <6000000000>;
+++		};
+++
++ 		qfprom: efuse@a4000 {
++ 			compatible = "qcom,ipq5332-qfprom", "qcom,qfprom";
++ 			reg = <0x000a4000 0x721>;
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-13-arm64-dts-qcom-Represent-xo_board-as-fixed-factor-cl.patch b/target/linux/qualcommbe/patches-6.18/2000-13-arm64-dts-qcom-Represent-xo_board-as-fixed-factor-cl.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9e93d023a660581fb4b3c22984aba73f32e1462
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-13-arm64-dts-qcom-Represent-xo_board-as-fixed-factor-cl.patch
+@@ -0,0 +1,50 @@
++From bdb4b6b30ba61da75108a49bfcd2de20d949f248 Mon Sep 17 00:00:00 2001
++From: Luo Jie <jie.luo@oss.qualcomm.com>
++Date: Tue, 6 Jan 2026 21:35:14 -0800
++Subject: [PATCH 2018/2034] arm64: dts: qcom: Represent xo_board as
++ fixed-factor clock on IPQ5332
++
++The xo_board clock is derived from the 48 MHz WiFi output clock (divided
++by 2), and not a standalone fixed frequency source.
++
++The previous implementation incorrectly modelled it as a fixed-clock with
++fixed frequency, which doesn't reflect the actual hardware clock tree.
++Update for fixed-factor-clock compatibility, and properly reference the
++source clock.
++
++Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
++Signed-off-by: Luo Jie <jie.luo@oss.qualcomm.com>
++---
++ arch/arm64/boot/dts/qcom/ipq5332-rdp-common.dtsi | 7 ++++++-
++ arch/arm64/boot/dts/qcom/ipq5332.dtsi            | 3 ++-
++ 2 files changed, 8 insertions(+), 2 deletions(-)
++
++--- a/arch/arm64/boot/dts/qcom/ipq5332-rdp-common.dtsi
+++++ b/arch/arm64/boot/dts/qcom/ipq5332-rdp-common.dtsi
++@@ -70,8 +70,13 @@
++ 	clock-frequency = <32000>;
++ };
++ 
+++/*
+++ * The frequency of xo_board is fixed to 24 MHZ, which is routed
+++ * from WiFi output clock 48 MHZ divided by 2.
+++ */
++ &xo_board {
++-	clock-frequency = <24000000>;
+++	clock-div = <2>;
+++	clock-mult = <1>;
++ };
++ 
++ &xo_clk {
++--- a/arch/arm64/boot/dts/qcom/ipq5332.dtsi
+++++ b/arch/arm64/boot/dts/qcom/ipq5332.dtsi
++@@ -42,7 +42,8 @@
++ 		};
++ 
++ 		xo_board: xo-board-clk {
++-			compatible = "fixed-clock";
+++			compatible = "fixed-factor-clock";
+++			clocks = <&ref_48mhz_clk>;
++ 			#clock-cells = <0>;
++ 		};
++ 
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-14-arm64-dts-qcom-ipq5424-Add-QPIC-SPI-NAND-controller-.patch b/target/linux/qualcommbe/patches-6.18/2000-14-arm64-dts-qcom-ipq5424-Add-QPIC-SPI-NAND-controller-.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..88e45dd208c58a77836d9139e7ca00e8be53b47e
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-14-arm64-dts-qcom-ipq5424-Add-QPIC-SPI-NAND-controller-.patch
+@@ -0,0 +1,61 @@
++From cdb1a4cbc696fd7084acf4b79f43c4b5d67b4a77 Mon Sep 17 00:00:00 2001
++From: Md Sadre Alam <quic_mdalam@quicinc.com>
++Date: Tue, 14 Oct 2025 16:35:29 +0530
++Subject: [PATCH 2029/2034] arm64: dts: qcom: ipq5424: Add QPIC SPI NAND
++ controller support
++
++Add device tree nodes for QPIC SPI NAND flash controller support
++on IPQ5424 SoC.
++
++The IPQ5424 SoC includes a QPIC controller that supports SPI NAND flash
++devices with hardware ECC capabilities and DMA support through BAM
++(Bus Access Manager).
++
++Signed-off-by: Md Sadre Alam <quic_mdalam@quicinc.com>
++Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
++---
++ arch/arm64/boot/dts/qcom/ipq5424.dtsi | 33 +++++++++++++++++++++++++++
++ 1 file changed, 33 insertions(+)
++
++--- a/arch/arm64/boot/dts/qcom/ipq5424.dtsi
+++++ b/arch/arm64/boot/dts/qcom/ipq5424.dtsi
++@@ -567,6 +567,39 @@
++ 			status = "disabled";
++ 		};
++ 
+++		qpic_bam: dma-controller@7984000 {
+++			compatible = "qcom,bam-v1.7.4", "qcom,bam-v1.7.0";
+++			reg = <0x0 0x07984000 0x0 0x1c000>;
+++			interrupts = <GIC_SPI 109 IRQ_TYPE_LEVEL_HIGH>;
+++			clocks = <&gcc GCC_QPIC_AHB_CLK>;
+++			clock-names = "bam_clk";
+++			#dma-cells = <1>;
+++			qcom,ee = <0>;
+++			status = "disabled";
+++		};
+++
+++		qpic_nand: spi@79b0000 {
+++			compatible = "qcom,ipq5424-snand", "qcom,ipq9574-snand";
+++			reg = <0x0 0x079b0000 0x0 0x10000>;
+++			#address-cells = <1>;
+++			#size-cells = <0>;
+++			clocks = <&gcc GCC_QPIC_CLK>,
+++				 <&gcc GCC_QPIC_AHB_CLK>,
+++				 <&gcc GCC_QPIC_IO_MACRO_CLK>;
+++			clock-names = "core",
+++				      "aon",
+++				      "iom";
+++
+++			dmas = <&qpic_bam 0>,
+++			       <&qpic_bam 1>,
+++			       <&qpic_bam 2>;
+++			dma-names = "tx",
+++				    "rx",
+++				    "cmd";
+++
+++			status = "disabled";
+++		};
+++
++ 		intc: interrupt-controller@f200000 {
++ 			compatible = "arm,gic-v3";
++ 			reg = <0 0xf200000 0 0x10000>, /* GICD */
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-15-arm64-dts-qcom-ipq5332-Add-QPIC-SPI-NAND-controller-.patch b/target/linux/qualcommbe/patches-6.18/2000-15-arm64-dts-qcom-ipq5332-Add-QPIC-SPI-NAND-controller-.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..b4f2c78fc9cb656c7c52267c4e2bee7f92d0f528
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-15-arm64-dts-qcom-ipq5332-Add-QPIC-SPI-NAND-controller-.patch
+@@ -0,0 +1,61 @@
++From 771461a630c9ad51cd3ced6ceac49ecd9262155c Mon Sep 17 00:00:00 2001
++From: Md Sadre Alam <quic_mdalam@quicinc.com>
++Date: Tue, 14 Oct 2025 16:35:30 +0530
++Subject: [PATCH 2030/2034] arm64: dts: qcom: ipq5332: Add QPIC SPI NAND
++ controller support
++
++Add device tree nodes for QPIC SPI NAND flash controller support
++on IPQ5332 SoC.
++
++The IPQ5332 SoC includes a QPIC controller that supports SPI NAND flash
++devices with hardware ECC capabilities and DMA support through BAM
++(Bus Access Manager).
++
++Signed-off-by: Md Sadre Alam <quic_mdalam@quicinc.com>
++Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
++---
++ arch/arm64/boot/dts/qcom/ipq5332.dtsi | 33 +++++++++++++++++++++++++++
++ 1 file changed, 33 insertions(+)
++
++--- a/arch/arm64/boot/dts/qcom/ipq5332.dtsi
+++++ b/arch/arm64/boot/dts/qcom/ipq5332.dtsi
++@@ -688,6 +688,39 @@
++ 			};
++ 		};
++ 
+++		qpic_bam: dma-controller@7984000 {
+++			compatible = "qcom,bam-v1.7.4", "qcom,bam-v1.7.0";
+++			reg = <0x07984000 0x1c000>;
+++			interrupts = <GIC_SPI 66 IRQ_TYPE_LEVEL_HIGH>;
+++			clocks = <&gcc GCC_QPIC_AHB_CLK>;
+++			clock-names = "bam_clk";
+++			#dma-cells = <1>;
+++			qcom,ee = <0>;
+++			status = "disabled";
+++		};
+++
+++		qpic_nand: spi@79b0000 {
+++			compatible = "qcom,ipq5332-snand", "qcom,ipq9574-snand";
+++			reg = <0x079b0000 0x10000>;
+++			#address-cells = <1>;
+++			#size-cells = <0>;
+++			clocks = <&gcc GCC_QPIC_CLK>,
+++				 <&gcc GCC_QPIC_AHB_CLK>,
+++				 <&gcc GCC_QPIC_IO_MACRO_CLK>;
+++			clock-names = "core",
+++				      "aon",
+++				      "iom";
+++
+++			dmas = <&qpic_bam 0>,
+++			       <&qpic_bam 1>,
+++			       <&qpic_bam 2>;
+++			dma-names = "tx",
+++				    "rx",
+++				    "cmd";
+++
+++			status = "disabled";
+++		};
+++
++ 		usb: usb@8af8800 {
++ 			compatible = "qcom,ipq5332-dwc3", "qcom,dwc3";
++ 			reg = <0x08af8800 0x400>;
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-16-arm64-dts-qcom-ipq5424-rdp466-Enable-QPIC-SPI-NAND-s.patch b/target/linux/qualcommbe/patches-6.18/2000-16-arm64-dts-qcom-ipq5424-rdp466-Enable-QPIC-SPI-NAND-s.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..10b9540e27999db1f68a4e1d6e7569c2166e1bde
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-16-arm64-dts-qcom-ipq5424-rdp466-Enable-QPIC-SPI-NAND-s.patch
+@@ -0,0 +1,80 @@
++From 12e682f48ff4660743ab4728210a88dd7f1ee2f5 Mon Sep 17 00:00:00 2001
++From: Md Sadre Alam <quic_mdalam@quicinc.com>
++Date: Tue, 14 Oct 2025 16:35:31 +0530
++Subject: [PATCH 2031/2034] arm64: dts: qcom: ipq5424-rdp466: Enable QPIC SPI
++ NAND support
++
++Enable QPIC SPI NAND flash controller support on the IPQ5424 RDP466
++reference design platform.
++
++The RDP466 board features a SPI NAND flash device connected to the QPIC
++controller for primary storage. This patch enables the QPIC BAM DMA
++controller and SPI NAND interface of QPIC, and configures the necessary
++pin control settings for proper operation.
++
++Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
++Signed-off-by: Md Sadre Alam <quic_mdalam@quicinc.com>
++---
++ arch/arm64/boot/dts/qcom/ipq5424-rdp466.dts | 44 +++++++++++++++++++++
++ 1 file changed, 44 insertions(+)
++
++--- a/arch/arm64/boot/dts/qcom/ipq5424-rdp466.dts
+++++ b/arch/arm64/boot/dts/qcom/ipq5424-rdp466.dts
++@@ -224,6 +224,29 @@
++ 		};
++ 	};
++ 
+++	qpic_snand_default_state: qpic-snand-default-state {
+++		clock-pins {
+++			pins = "gpio5";
+++			function = "qspi_clk";
+++			drive-strength = <8>;
+++			bias-pull-down;
+++		};
+++
+++		cs-pins {
+++			pins = "gpio4";
+++			function = "qspi_cs";
+++			drive-strength = <8>;
+++			bias-pull-up;
+++		};
+++
+++		data-pins {
+++			pins = "gpio0", "gpio1", "gpio2", "gpio3";
+++			function = "qspi_data";
+++			drive-strength = <8>;
+++			bias-pull-down;
+++		};
+++	};
+++
++ 	uart0_pins: uart0-default-state {
++ 		pins = "gpio10", "gpio11", "gpio12", "gpio13";
++ 		function = "uart0";
++@@ -246,6 +269,27 @@
++ 	};
++ };
++ 
+++&qpic_bam {
+++	status = "okay";
+++};
+++
+++&qpic_nand {
+++	pinctrl-0 = <&qpic_snand_default_state>;
+++	pinctrl-names = "default";
+++
+++	status = "okay";
+++
+++	flash@0 {
+++		compatible = "spi-nand";
+++		reg = <0>;
+++		#address-cells = <1>;
+++		#size-cells = <1>;
+++		nand-ecc-engine = <&qpic_nand>;
+++		nand-ecc-strength = <4>;
+++		nand-ecc-step-size = <512>;
+++	};
+++};
+++
++ &uart0 {
++ 	pinctrl-0 = <&uart0_pins>;
++ 	pinctrl-names = "default";
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-17-arm64-dts-qcom-pq5332-rdp-common-Enable-QPIC-SPI-NAN.patch b/target/linux/qualcommbe/patches-6.18/2000-17-arm64-dts-qcom-pq5332-rdp-common-Enable-QPIC-SPI-NAN.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..dcdfe7337ad55f5b16df2c09cbc31e0c2c2906a9
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-17-arm64-dts-qcom-pq5332-rdp-common-Enable-QPIC-SPI-NAN.patch
+@@ -0,0 +1,66 @@
++From 65cd6ce0b523b2dbcbdeb31ff76d9f575186cf1f Mon Sep 17 00:00:00 2001
++From: Md Sadre Alam <quic_mdalam@quicinc.com>
++Date: Tue, 14 Oct 2025 16:35:32 +0530
++Subject: [PATCH 2032/2034] arm64: dts: qcom: pq5332-rdp-common: Enable QPIC
++ SPI NAND support
++
++Enable QPIC SPI NAND flash controller support on the IPQ5332 reference
++design platform.
++
++Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
++Signed-off-by: Md Sadre Alam <quic_mdalam@quicinc.com>
++---
++ .../boot/dts/qcom/ipq5332-rdp-common.dtsi     | 44 +++++++++++++++++++
++ 1 file changed, 44 insertions(+)
++
++--- a/arch/arm64/boot/dts/qcom/ipq5332-rdp-common.dtsi
+++++ b/arch/arm64/boot/dts/qcom/ipq5332-rdp-common.dtsi
++@@ -98,4 +98,48 @@
++ 		drive-strength = <8>;
++ 		bias-pull-down;
++ 	};
+++
+++	qpic_snand_default_state: qpic-snand-default-state {
+++		clock-pins {
+++			pins = "gpio13";
+++			function = "qspi_clk";
+++			drive-strength = <8>;
+++			bias-disable;
+++		};
+++
+++		cs-pins {
+++			pins = "gpio12";
+++			function = "qspi_cs";
+++			drive-strength = <8>;
+++			bias-disable;
+++		};
+++
+++		data-pins {
+++			pins = "gpio8", "gpio9", "gpio10", "gpio11";
+++			function = "qspi_data";
+++			drive-strength = <8>;
+++			bias-disable;
+++		};
+++	};
+++};
+++
+++&qpic_bam {
+++	status = "okay";
+++};
+++
+++&qpic_nand {
+++	pinctrl-0 = <&qpic_snand_default_state>;
+++	pinctrl-names = "default";
+++
+++	status = "okay";
+++
+++	flash@0 {
+++		compatible = "spi-nand";
+++		reg = <0>;
+++		#address-cells = <1>;
+++		#size-cells = <1>;
+++		nand-ecc-engine = <&qpic_nand>;
+++		nand-ecc-strength = <4>;
+++		nand-ecc-step-size = <512>;
+++	};
++ };
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-18-arm64-dts-qcom-ipq5424-rdp466-Remove-eMMC-support.patch b/target/linux/qualcommbe/patches-6.18/2000-18-arm64-dts-qcom-ipq5424-rdp466-Remove-eMMC-support.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..37c485755dff4086d383ae46f91a8d4fdfc71afb
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-18-arm64-dts-qcom-ipq5424-rdp466-Remove-eMMC-support.patch
+@@ -0,0 +1,65 @@
++From dcadd342229a26cacff72e7c441243844c2b7010 Mon Sep 17 00:00:00 2001
++From: Md Sadre Alam <quic_mdalam@quicinc.com>
++Date: Tue, 14 Oct 2025 16:35:33 +0530
++Subject: [PATCH 2033/2034] arm64: dts: qcom: ipq5424-rdp466: Remove eMMC
++ support
++
++Remove eMMC support from the IPQ5424 RDP466 board configuration to
++resolve GPIO pin conflicts with SPI NAND interface.
++
++The IPQ5424 RDP466 board is designed with NOR + NAND as the default boot
++mode configuration. The eMMC controller and SPI NAND controller share
++the same GPIO pins, creating a hardware conflict:
++
++Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
++Signed-off-by: Md Sadre Alam <quic_mdalam@quicinc.com>
++---
++ arch/arm64/boot/dts/qcom/ipq5424-rdp466.dts | 30 ---------------------
++ 1 file changed, 30 deletions(-)
++
++--- a/arch/arm64/boot/dts/qcom/ipq5424-rdp466.dts
+++++ b/arch/arm64/boot/dts/qcom/ipq5424-rdp466.dts
++@@ -124,13 +124,6 @@
++ 	status = "okay";
++ };
++ 
++-&sdhc {
++-	pinctrl-0 = <&sdc_default_state>;
++-	pinctrl-names = "default";
++-
++-	status = "okay";
++-};
++-
++ &sleep_clk {
++ 	clock-frequency = <32000>;
++ };
++@@ -201,29 +194,6 @@
++ 		};
++ 	};
++ 
++-	sdc_default_state: sdc-default-state {
++-		clk-pins {
++-			pins = "gpio5";
++-			function = "sdc_clk";
++-			drive-strength = <8>;
++-			bias-disable;
++-		};
++-
++-		cmd-pins {
++-			pins = "gpio4";
++-			function = "sdc_cmd";
++-			drive-strength = <8>;
++-			bias-pull-up;
++-		};
++-
++-		data-pins {
++-			pins = "gpio0", "gpio1", "gpio2", "gpio3";
++-			function = "sdc_data";
++-			drive-strength = <8>;
++-			bias-pull-up;
++-		};
++-	};
++-
++ 	qpic_snand_default_state: qpic-snand-default-state {
++ 		clock-pins {
++ 			pins = "gpio5";
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-19-arm64-dts-qcom-ipq5332-rdp442-Remove-eMMC-support.patch b/target/linux/qualcommbe/patches-6.18/2000-19-arm64-dts-qcom-ipq5332-rdp442-Remove-eMMC-support.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..abc91bb0f91f5b4ca8b2991ced5db7e5f5d00d70
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-19-arm64-dts-qcom-ipq5332-rdp442-Remove-eMMC-support.patch
+@@ -0,0 +1,69 @@
++From 8b8cbee6aec361bfa363a7ab45cb3259330289fe Mon Sep 17 00:00:00 2001
++From: Md Sadre Alam <quic_mdalam@quicinc.com>
++Date: Tue, 14 Oct 2025 16:35:34 +0530
++Subject: [PATCH 2034/2034] arm64: dts: qcom: ipq5332-rdp442: Remove eMMC
++ support
++
++Remove eMMC support from the IPQ5332 RDP442 board configuration to
++align with the board's default NOR+NAND boot mode design.
++
++The IPQ5332 RDP442 board is designed with NOR+NAND as the default boot
++mode configuration. The eMMC and SPI NAND interface share
++same GPIO
++
++Reviewed-by: Konrad Dybcio <konrad.dybcio@oss.qualcomm.com>
++Signed-off-by: Md Sadre Alam <quic_mdalam@quicinc.com>
++---
++ arch/arm64/boot/dts/qcom/ipq5332-rdp442.dts | 34 ---------------------
++ 1 file changed, 34 deletions(-)
++
++--- a/arch/arm64/boot/dts/qcom/ipq5332-rdp442.dts
+++++ b/arch/arm64/boot/dts/qcom/ipq5332-rdp442.dts
++@@ -35,17 +35,6 @@
++ 	};
++ };
++ 
++-&sdhc {
++-	bus-width = <4>;
++-	max-frequency = <192000000>;
++-	mmc-ddr-1_8v;
++-	mmc-hs200-1_8v;
++-	non-removable;
++-	pinctrl-0 = <&sdc_default_state>;
++-	pinctrl-names = "default";
++-	status = "okay";
++-};
++-
++ &tlmm {
++ 	i2c_1_pins: i2c-1-state {
++ 		pins = "gpio29", "gpio30";
++@@ -54,29 +43,6 @@
++ 		bias-pull-up;
++ 	};
++ 
++-	sdc_default_state: sdc-default-state {
++-		clk-pins {
++-			pins = "gpio13";
++-			function = "sdc_clk";
++-			drive-strength = <8>;
++-			bias-disable;
++-		};
++-
++-		cmd-pins {
++-			pins = "gpio12";
++-			function = "sdc_cmd";
++-			drive-strength = <8>;
++-			bias-pull-up;
++-		};
++-
++-		data-pins {
++-			pins = "gpio8", "gpio9", "gpio10", "gpio11";
++-			function = "sdc_data";
++-			drive-strength = <8>;
++-			bias-pull-up;
++-		};
++-	};
++-
++ 	spi_0_data_clk_pins: spi-0-data-clk-state {
++ 		pins = "gpio14", "gpio15", "gpio16";
++ 		function = "blsp0_spi";
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-20-arm64-dts-qcom-add-wifi-node-for-IPQ5332-based-RDP44.patch b/target/linux/qualcommbe/patches-6.18/2000-20-arm64-dts-qcom-add-wifi-node-for-IPQ5332-based-RDP44.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..12ed7222ca42c7dc94e6bec1d5fdac087a540226
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-20-arm64-dts-qcom-add-wifi-node-for-IPQ5332-based-RDP44.patch
+@@ -0,0 +1,228 @@
++From 0d2a58e0bea5cee085a6f4b44f95dac8c1381c6f Mon Sep 17 00:00:00 2001
++From: JiaY-shi <shi05275@163.com>
++Date: Mon, 19 Jan 2026 18:03:44 +0800
++Subject: [PATCH] arm64: dts: qcom: add wifi node for IPQ5332 based RDP441
++
++RDP441 is based on IPQ5332. It has inbuilt AHB bus based IPQ5332 WiFi
++device.
++
++Describe and add WiFi node for RDP441. Also, reserve the memory
++required by IPQ5332 firmware.
++
++Depends-On: [PATCH V2 0/2] mailbox: tmel-qmp: Introduce QCOM TMEL QMP mailbox driver
++Depends-On: [PATCH V3 0/8] Add new driver for WCSS secure PIL loading
++Link: https://lore.kernel.org/lkml/20241231054900.2144961-1-quic_srichara@quicinc.com/
++Link: https://lore.kernel.org/lkml/20250107101647.2087358-1-quic_gokulsri@quicinc.com/
++
++Signed-off-by: Raj Kumar Bhagat <quic_rajkbhag@quicinc.com>
++---
++ arch/arm64/boot/dts/qcom/ipq5332-rdp441.dts |  64 ++++++++++-
++ arch/arm64/boot/dts/qcom/ipq5332.dtsi       | 113 ++++++++++++++++++++
++ 2 files changed, 176 insertions(+), 1 deletion(-)
++
++--- a/arch/arm64/boot/dts/qcom/ipq5332-rdp441.dts
+++++ b/arch/arm64/boot/dts/qcom/ipq5332-rdp441.dts
++@@ -2,7 +2,7 @@
++ /*
++  * IPQ5332 AP-MI01.2 board device tree source
++  *
++- * Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
+++ * Copyright (c) 2022-2025 Qualcomm Innovation Center, Inc. All rights reserved.
++  */
++ 
++ /dts-v1/;
++@@ -12,6 +12,61 @@
++ / {
++ 	model = "Qualcomm Technologies, Inc. IPQ5332 MI01.2";
++ 	compatible = "qcom,ipq5332-ap-mi01.2", "qcom,ipq5332";
+++
+++	/*                 Default Profile
+++	 * +============+==============+=====================+
+++	 * |            |              |                     |
+++	 * | Region     | Start Offset |       Size          |
+++	 * |            |              |                     |
+++	 * +------------+--------------+---------------------+
+++	 * |            |              |                     |
+++	 * |            |              |                     |
+++	 * |            |              |                     |
+++	 * | WLAN Q6    |  0x4A900000  |       43MB          |
+++	 * |            |              |                     |
+++	 * |            |              |                     |
+++	 * +------------+--------------+---------------------+
+++	 * | M3 Dump    |  0x4D400000  |       1MB           |
+++	 * +------------+--------------+---------------------+
+++	 * | Q6 caldb   |  0x4D500000  |       5MB           |
+++	 * +------------+--------------+---------------------+
+++	 * | MLO        |  0x4DB00000  |       18MB          |
+++	 * +============+==============+=====================+
+++	 * |                                                 |
+++	 * |                                                 |
+++	 * |                                                 |
+++	 * |            Rest of memory for Linux             |
+++	 * |                                                 |
+++	 * |                                                 |
+++	 * |                                                 |
+++	 * +=================================================+
+++	 */
+++
+++	reserved-memory {
+++		#address-cells = <2>;
+++		#size-cells = <2>;
+++		ranges;
+++
+++		q6_region: wcss@4a900000 {
+++			reg = <0x0 0x4a900000 0x0 0x02b00000>;
+++			no-map;
+++		};
+++
+++		m3_dump: m3-dump@4d400000 {
+++			reg = <0x0 0x4d400000 0x0 0x100000>;
+++			no-map;
+++		};
+++
+++		q6_caldb: q6-caldb@4d500000 {
+++			reg = <0x0 0x4d500000 0x0 0x500000>;
+++			no-map;
+++		};
+++
+++		mlo_mem: mlo-global-mem@4db00000 {
+++			reg = <0x0 0x4db00000 0x0 0x01200000>;
+++			no-map;
+++		};
+++	};
++ };
++ 
++ &blsp1_i2c1 {
++@@ -139,3 +194,10 @@
++ 		};
++ 	};
++ };
+++
+++&wifi0 {
+++	memory-region = <&q6_region>, <&m3_dump>, <&q6_caldb>, <&mlo_mem>;
+++	memory-region-names = "q6-region", "m3-dump", "q6-caldb", "mlo-global-mem";
+++	qcom,rproc = <&q6v5_wcss>;
+++	status = "okay";
+++};
++--- a/arch/arm64/boot/dts/qcom/ipq5332.dtsi
+++++ b/arch/arm64/boot/dts/qcom/ipq5332.dtsi
++@@ -970,6 +970,119 @@
++ 			};
++ 		};
++ 
+++		wifi0: wifi@c000000 {
+++			compatible = "qcom,ipq5332-wifi";
+++			reg = <0x0c000000 0x1000000>;
+++			clocks = <&gcc GCC_XO_CLK>;
+++			clock-names = "xo";
+++			interrupts-extended = <&smp2p_wcss_in 8 IRQ_TYPE_NONE>,
+++					      <&smp2p_wcss_in 9 IRQ_TYPE_NONE>,
+++					      <&smp2p_wcss_in 12 IRQ_TYPE_NONE>,
+++					      <&smp2p_wcss_in 11 IRQ_TYPE_NONE>,
+++					      <&intc GIC_SPI 559 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 560 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 561 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 422 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 423 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 424 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 425 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 426 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 427 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 428 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 429 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 430 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 431 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 432 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 433 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 491 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 495 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 493 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 544 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 457 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 466 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 497 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 454 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 453 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 452 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 451 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 488 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 488 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 484 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 554 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 554 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 549 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 507 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 500 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 499 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 498 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 450 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 449 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 448 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 447 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 543 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 486 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 486 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 482 IRQ_TYPE_EDGE_RISING>,
+++					      <&intc GIC_SPI 419 IRQ_TYPE_EDGE_RISING>;
+++			interrupt-names = "fatal",
+++					  "ready",
+++					  "spawn",
+++					  "stop-ack",
+++					  "misc-pulse1",
+++					  "misc-latch",
+++					  "sw-exception",
+++					  "ce0",
+++					  "ce1",
+++					  "ce2",
+++					  "ce3",
+++					  "ce4",
+++					  "ce5",
+++					  "ce6",
+++					  "ce7",
+++					  "ce8",
+++					  "ce9",
+++					  "ce10",
+++					  "ce11",
+++					  "host2wbm-desc-feed",
+++					  "host2reo-re-injection",
+++					  "host2reo-command",
+++					  "host2rxdma-monitor-ring1",
+++					  "reo2ost-exception",
+++					  "wbm2host-rx-release",
+++					  "reo2host-status",
+++					  "reo2host-destination-ring4",
+++					  "reo2host-destination-ring3",
+++					  "reo2host-destination-ring2",
+++					  "reo2host-destination-ring1",
+++					  "rxdma2host-monitor-destination-mac3",
+++					  "rxdma2host-monitor-destination-mac2",
+++					  "rxdma2host-monitor-destination-mac1",
+++					  "host2rxdma-host-buf-ring-mac3",
+++					  "host2rxdma-host-buf-ring-mac2",
+++					  "host2rxdma-host-buf-ring-mac1",
+++					  "host2tcl-input-ring4",
+++					  "host2tcl-input-ring3",
+++					  "host2tcl-input-ring2",
+++					  "host2tcl-input-ring1",
+++					  "wbm2host-tx-completions-ring4",
+++					  "wbm2host-tx-completions-ring3",
+++					  "wbm2host-tx-completions-ring2",
+++					  "wbm2host-tx-completions-ring1",
+++					  "host2tx-monitor-ring1",
+++					  "txmon2host-monitor-destination-mac3",
+++					  "txmon2host-monitor-destination-mac2",
+++					  "txmon2host-monitor-destination-mac1",
+++					  "umac-reset";
+++
+++			qcom,smem-states = <&smp2p_wcss_out 8>,
+++					   <&smp2p_wcss_out 9>,
+++					   <&smp2p_wcss_out 10>;
+++			qcom,smem-state-names = "shutdown",
+++						"stop",
+++						"spawn";
+++			status = "disabled";
+++		};
+++
++ 		q6v5_wcss: remoteproc@d100000 {
++ 			compatible = "qcom,ipq5332-wcss-sec-pil";
++ 			reg = <0x0d100000 0x10000>;
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-21-phy-qcom-add-ipq5332-usb3-uniphy.patch b/target/linux/qualcommbe/patches-6.18/2000-21-phy-qcom-add-ipq5332-usb3-uniphy.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f804ff6a25f9fcd6fa6ae84d9f88faf4259696a
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-21-phy-qcom-add-ipq5332-usb3-uniphy.patch
+@@ -0,0 +1,302 @@
++Subject: [PATCH] phy: qcom: add IPQ5332 USB3 22ULL UNIPHY
++
++Add the open-source Qualcomm 22ULL SuperSpeed USB UNIPHY driver used by
++IPQ5332.  The PCIe0 combo PHY can then provide the USB3 PIPE clock and
++PHY for the DWC3 controller while the TCSR mux selects the USB path.
++
++---
++ drivers/phy/qualcomm/Kconfig                |  10 +
++ drivers/phy/qualcomm/Makefile               |   1 +
++ drivers/phy/qualcomm/phy-qcom-uniphy-usb.c  | 258 ++++++++++++++++++++
++ 3 files changed, 269 insertions(+)
++
++--- a/drivers/phy/qualcomm/Kconfig
+++++ b/drivers/phy/qualcomm/Kconfig
++@@ -173,6 +173,16 @@ config PHY_QCOM_M31_EUSB
++ 	  up of the associated USB repeater that is paired with the eUSB2
++ 	  PHY.
++ 
+++config PHY_QCOM_UNIPHY_USB
+++	tristate "Qualcomm IPQ5332 USB SuperSpeed UNIPHY driver"
+++	depends on USB && OF && (ARCH_QCOM || COMPILE_TEST)
+++	depends on COMMON_CLK
+++	select GENERIC_PHY
+++	select MFD_SYSCON
+++	help
+++	  Enable the Qualcomm 22ULL SuperSpeed USB UNIPHY used by the
+++	  IPQ5332 DWC3 controller.
+++
++ config PHY_QCOM_USB_HS
++ 	tristate "Qualcomm USB HS PHY module"
++ 	depends on USB_ULPI_BUS
++--- a/drivers/phy/qualcomm/Makefile
+++++ b/drivers/phy/qualcomm/Makefile
++@@ -18,6 +18,7 @@
++ obj-$(CONFIG_PHY_QCOM_QUSB2)		+= phy-qcom-qusb2.o
++ obj-$(CONFIG_PHY_QCOM_EUSB2_REPEATER)	+= phy-qcom-eusb2-repeater.o
++ obj-$(CONFIG_PHY_QCOM_UNIPHY_PCIE_28LP)	+= phy-qcom-uniphy-pcie-28lp.o
+++obj-$(CONFIG_PHY_QCOM_UNIPHY_USB)	+= phy-qcom-uniphy-usb.o
++ obj-$(CONFIG_PHY_QCOM_USB_HS) 		+= phy-qcom-usb-hs.o
++ obj-$(CONFIG_PHY_QCOM_USB_HSIC) 	+= phy-qcom-usb-hsic.o
++ obj-$(CONFIG_PHY_QCOM_USB_HS_28NM)	+= phy-qcom-usb-hs-28nm.o
++--- /dev/null
+++++ b/drivers/phy/qualcomm/phy-qcom-uniphy-usb.c
++@@ -0,0 +1,258 @@
+++// SPDX-License-Identifier: GPL-2.0+
+++/*
+++ * Copyright (c) 2023, Qualcomm Innovation Center, Inc.
+++ *
+++ * Qualcomm IPQ5332 22ULL Super-Speed USB UNIPHY.
+++ */
+++
+++#include <linux/clk.h>
+++#include <linux/clk-provider.h>
+++#include <linux/delay.h>
+++#include <linux/err.h>
+++#include <linux/io.h>
+++#include <linux/kernel.h>
+++#include <linux/mfd/syscon.h>
+++#include <linux/module.h>
+++#include <linux/of.h>
+++#include <linux/of_device.h>
+++#include <linux/phy/phy.h>
+++#include <linux/platform_device.h>
+++#include <linux/regmap.h>
+++#include <linux/regulator/consumer.h>
+++#include <linux/reset.h>
+++
+++#define PCIE_USB_COMBO_PHY_CFG_MISC1			0x214
+++#define PCIE_USB_COMBO_PHY_CFG_RX_AFE_2			0x7c4
+++#define PCIE_USB_COMBO_PHY_CFG_RX_DLF_DEMUX_2		0x7e8
+++
+++#define TCSR_USB_MUX_SEL					BIT(0)
+++
+++struct phy_init_tbl {
+++	unsigned int offset;
+++	unsigned int val;
+++};
+++
+++#define PHY_INIT_CFG(o, v)		\
+++	{				\
+++		.offset = (o),		\
+++		.val = (v),		\
+++	}
+++
+++struct uniphy_cfg {
+++	const struct phy_init_tbl *init_seq;
+++	int num_init_seq;
+++};
+++
+++struct uniphy_usb {
+++	struct device *dev;
+++	const struct uniphy_cfg *cfg;
+++	struct phy *phy;
+++	void __iomem *base;
+++	struct clk_bulk_data *clks;
+++	unsigned int num_clks;
+++	struct reset_control *reset;
+++	struct regulator *vreg;
+++	struct clk_fixed_rate pipe_clk_fixed;
+++	struct regmap *tcsr;
+++	unsigned int usb_mux_offset;
+++};
+++
+++static const struct phy_init_tbl ipq5332_usb_uniphy_init_tbl[] = {
+++	PHY_INIT_CFG(PCIE_USB_COMBO_PHY_CFG_RX_AFE_2, 0x1076),
+++	PHY_INIT_CFG(PCIE_USB_COMBO_PHY_CFG_RX_DLF_DEMUX_2, 0x3142),
+++	PHY_INIT_CFG(PCIE_USB_COMBO_PHY_CFG_MISC1, 0x3),
+++};
+++
+++static const struct uniphy_cfg ipq5332_usb_uniphy_cfg = {
+++	.init_seq = ipq5332_usb_uniphy_init_tbl,
+++	.num_init_seq = ARRAY_SIZE(ipq5332_usb_uniphy_init_tbl),
+++};
+++
+++static int uniphy_usb_mux_enable(struct uniphy_usb *uniphy, bool enable)
+++{
+++	if (!uniphy->tcsr)
+++		return -EINVAL;
+++
+++	return regmap_update_bits(uniphy->tcsr, uniphy->usb_mux_offset,
+++				  TCSR_USB_MUX_SEL,
+++				  enable ? TCSR_USB_MUX_SEL : 0);
+++}
+++
+++static int uniphy_usb_init(struct phy *phy)
+++{
+++	struct uniphy_usb *uniphy = phy_get_drvdata(phy);
+++	const struct uniphy_cfg *cfg = uniphy->cfg;
+++	const struct phy_init_tbl *tbl = cfg->init_seq;
+++	void __iomem *base = uniphy->base;
+++	struct device *dev = uniphy->dev;
+++	int i;
+++	int ret;
+++
+++	ret = regulator_enable(uniphy->vreg);
+++	if (ret)
+++		return dev_err_probe(dev, ret, "failed to enable regulator\n");
+++
+++	ret = reset_control_assert(uniphy->reset);
+++	if (ret)
+++		goto err_disable_regulator;
+++
+++	usleep_range(1, 5);
+++
+++	ret = reset_control_deassert(uniphy->reset);
+++	if (ret)
+++		goto err_disable_regulator;
+++
+++	ret = uniphy_usb_mux_enable(uniphy, true);
+++	if (ret)
+++		goto err_assert_reset;
+++
+++	ret = clk_bulk_prepare_enable(uniphy->num_clks, uniphy->clks);
+++	if (ret)
+++		goto err_disable_mux;
+++
+++	/* PHY autoload delay. */
+++	usleep_range(35, 40);
+++
+++	for (i = 0; i < cfg->num_init_seq; i++)
+++		writel(tbl[i].val, base + tbl[i].offset);
+++
+++	return 0;
+++
+++err_disable_mux:
+++	uniphy_usb_mux_enable(uniphy, false);
+++err_assert_reset:
+++	reset_control_assert(uniphy->reset);
+++err_disable_regulator:
+++	regulator_disable(uniphy->vreg);
+++	return ret;
+++}
+++
+++static int uniphy_usb_shutdown(struct phy *phy)
+++{
+++	struct uniphy_usb *uniphy = phy_get_drvdata(phy);
+++
+++	clk_bulk_disable_unprepare(uniphy->num_clks, uniphy->clks);
+++	uniphy_usb_mux_enable(uniphy, false);
+++	reset_control_assert(uniphy->reset);
+++	regulator_disable(uniphy->vreg);
+++
+++	return 0;
+++}
+++
+++static const struct phy_ops uniphy_usb_ops = {
+++	.power_on = uniphy_usb_init,
+++	.power_off = uniphy_usb_shutdown,
+++	.owner = THIS_MODULE,
+++};
+++
+++static void phy_clk_release_provider(void *res)
+++{
+++	of_clk_del_provider(res);
+++}
+++
+++static int phy_pipe_clk_register(struct uniphy_usb *uniphy,
+++				 struct device_node *np)
+++{
+++	struct clk_fixed_rate *fixed = &uniphy->pipe_clk_fixed;
+++	struct device *dev = uniphy->dev;
+++	struct clk_init_data init = {};
+++	int ret;
+++
+++	ret = of_property_read_string(np, "clock-output-names", &init.name);
+++	if (ret)
+++		return dev_err_probe(dev, ret,
+++				     "%pOFn: missing clock-output-names\n", np);
+++
+++	init.ops = &clk_fixed_rate_ops;
+++	fixed->fixed_rate = 250000000;
+++	fixed->hw.init = &init;
+++
+++	ret = devm_clk_hw_register(dev, &fixed->hw);
+++	if (ret)
+++		return ret;
+++
+++	ret = of_clk_add_hw_provider(np, of_clk_hw_simple_get, &fixed->hw);
+++	if (ret)
+++		return ret;
+++
+++	return devm_add_action_or_reset(dev, phy_clk_release_provider, np);
+++}
+++
+++static int qcom_uniphy_usb_probe(struct platform_device *pdev)
+++{
+++	struct device *dev = &pdev->dev;
+++	struct phy_provider *phy_provider;
+++	struct uniphy_usb *uniphy;
+++	int ret;
+++
+++	uniphy = devm_kzalloc(dev, sizeof(*uniphy), GFP_KERNEL);
+++	if (!uniphy)
+++		return -ENOMEM;
+++
+++	uniphy->dev = dev;
+++	uniphy->cfg = of_device_get_match_data(dev);
+++	if (!uniphy->cfg)
+++		return -EINVAL;
+++
+++	uniphy->base = devm_platform_ioremap_resource(pdev, 0);
+++	if (IS_ERR(uniphy->base))
+++		return PTR_ERR(uniphy->base);
+++
+++	ret = devm_clk_bulk_get_all(dev, &uniphy->clks);
+++	if (ret < 0)
+++		return dev_err_probe(dev, ret, "failed to get clocks\n");
+++	uniphy->num_clks = ret;
+++
+++	uniphy->tcsr = syscon_regmap_lookup_by_phandle_args(
+++		dev->of_node, "qcom,phy-usb-mux-sel",
+++		1, &uniphy->usb_mux_offset);
+++	if (IS_ERR(uniphy->tcsr))
+++		return dev_err_probe(dev, PTR_ERR(uniphy->tcsr),
+++				     "failed to get USB mux\n");
+++
+++	uniphy->reset = devm_reset_control_get_exclusive_by_index(dev, 0);
+++	if (IS_ERR(uniphy->reset))
+++		return dev_err_probe(dev, PTR_ERR(uniphy->reset),
+++				     "failed to get reset\n");
+++
+++	uniphy->vreg = devm_regulator_get(dev, "vdd");
+++	if (IS_ERR(uniphy->vreg))
+++		return dev_err_probe(dev, PTR_ERR(uniphy->vreg),
+++				     "failed to get vdd regulator\n");
+++
+++	ret = phy_pipe_clk_register(uniphy, dev->of_node);
+++	if (ret)
+++		return dev_err_probe(dev, ret,
+++				     "failed to register pipe clock\n");
+++
+++	uniphy->phy = devm_phy_create(dev, NULL, &uniphy_usb_ops);
+++	if (IS_ERR(uniphy->phy))
+++		return dev_err_probe(dev, PTR_ERR(uniphy->phy),
+++				     "failed to create PHY\n");
+++
+++	phy_set_drvdata(uniphy->phy, uniphy);
+++
+++	phy_provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
+++	return PTR_ERR_OR_ZERO(phy_provider);
+++}
+++
+++static const struct of_device_id qcom_uniphy_usb_of_match[] = {
+++	{
+++		.compatible = "qcom,ipq5332-usb-uniphy",
+++		.data = &ipq5332_usb_uniphy_cfg,
+++	},
+++	{}
+++};
+++MODULE_DEVICE_TABLE(of, qcom_uniphy_usb_of_match);
+++
+++static struct platform_driver qcom_uniphy_usb_driver = {
+++	.probe = qcom_uniphy_usb_probe,
+++	.driver = {
+++		.of_match_table = qcom_uniphy_usb_of_match,
+++		.name = "qcom-uniphy-usb",
+++	},
+++};
+++module_platform_driver(qcom_uniphy_usb_driver);
+++
+++MODULE_DESCRIPTION("Qualcomm IPQ5332 Super-Speed USB UNIPHY driver");
+++MODULE_LICENSE("GPL");

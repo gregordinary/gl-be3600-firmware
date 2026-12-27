@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gregordinary <33880035+gregordinary@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 04:33:53 +0000
+Subject: [PATCH] wifi-scripts: define wdev_reset before its first use
+
+ucode does not hoist functions. wdev_teardown_cb() calls wdev_reset()
+when a retry arrived during a failed setup or its teardown, and the
+function was defined further down, so the callback ended in a reference
+error. The radio then stayed down until the next "wifi up".
+
+It hits boards whose second PHY appears while the first one is being set
+up, such as the GL-BE3600: 5 GHz was missing after a reboot.
+
+Fixes: d0d2aeb50e ("wifi-scripts: retry setup after a late PHY appears")
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/package/network/config/wifi-scripts/files/lib/netifd/wireless-device.uc b/package/network/config/wifi-scripts/files/lib/netifd/wireless-device.uc
+index 2176a398fe550e516e2d88d02571ee776e081f84..408437287542b0a77138fbcf2f8ba70611ac2250 100644
+--- a/package/network/config/wifi-scripts/files/lib/netifd/wireless-device.uc
++++ b/package/network/config/wifi-scripts/files/lib/netifd/wireless-device.uc
+@@ -290,6 +290,13 @@ function wdev_setup_cb(wdev)
+ 	wdev.teardown();
+ }
+ 
++function wdev_reset(wdev)
++{
++	wdev.retry = DEFAULT_RETRY;
++	delete wdev.retry_setup_failed;
++	delete wdev.retry_setup_pending;
++}
++
+ function wdev_teardown_cb(wdev)
+ {
+ 	client_bridge_stale_release(wdev);
+@@ -511,13 +518,6 @@ function wdev_update_disabled_vifs(wdev)
+ 	return wdev.config_change;
+ }
+ 
+-function wdev_reset(wdev)
+-{
+-	wdev.retry = DEFAULT_RETRY;
+-	delete wdev.retry_setup_failed;
+-	delete wdev.retry_setup_pending;
+-}
+-
+ function update(data)
+ {
+ 	if (is_equal(this.data, data))

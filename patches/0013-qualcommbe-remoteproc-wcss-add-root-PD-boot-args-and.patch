@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gregordinary <33880035+gregordinary@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 01:29:54 +0000
+Subject: [PATCH] qualcommbe: remoteproc: wcss: add root PD boot-args and
+ UserPD PIDs
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+
+diff --git a/target/linux/qualcommbe/patches-6.18/2000-09-remoteproc-qcom-wcss-add-rootpd-bootargs-and-upd-pids.patch b/target/linux/qualcommbe/patches-6.18/2000-09-remoteproc-qcom-wcss-add-rootpd-bootargs-and-upd-pids.patch
+new file mode 100644
+index 0000000000000000000000000000000000000000..7489693bd36c3f80bdb967f88dd2b19b7a57035d
+--- /dev/null
++++ b/target/linux/qualcommbe/patches-6.18/2000-09-remoteproc-qcom-wcss-add-rootpd-bootargs-and-upd-pids.patch
+@@ -0,0 +1,85 @@
++From: gregordinary <33880035+gregordinary@users.noreply.github.com>
++Date: Sun, 27 Dec 2026 01:30:00 +0000
++Subject: [PATCH] remoteproc: qcom: wcss: add root PD boot-args and UserPD PIDs
++
++The boot-args table in SMEM can start with records for the root PD, such as
++the PCIe port and PERST GPIO of a companion radio. The vendor device trees
++carry them in "boot-args", one byte per cell. Write them ahead of the
++UserPD entries.
++
++UserPD PIDs do not have to be consecutive: WLAN.WBE.1.6 has its shared
++read-only image at PID 5, also when PID 4 is unused. Take the PIDs from
++"upd-pids" when it is present.
++
++Boards without these properties get the same table as before.
++
++---
++--- a/drivers/remoteproc/qcom_q6v5_wcss_sec.c
+++++ b/drivers/remoteproc/qcom_q6v5_wcss_sec.c
++@@ -192,6 +192,10 @@
++ 	void *smem;
++ 	u32 smem_id;
++ 	int num_userpds;
+++	int num_rootpd_args;
+++	size_t data_len;
+++	u32 val;
+++	u8 *args;
++ 	int i;
++ 	int ret;
++ 
++@@ -205,14 +209,40 @@
++ 	if (num_userpds <= 0 || num_userpds > WCSS_USERPD_MAX)
++ 		return num_userpds < 0 ? num_userpds : -E2BIG;
++ 
+++	/* Optional records for the root PD itself, one byte per cell. They go
+++	 * ahead of the UserPD entries.
+++	 */
+++	num_rootpd_args = of_property_count_u32_elems(wcss->dev->of_node,
+++						      "boot-args");
+++	if (num_rootpd_args < 0)
+++		num_rootpd_args = 0;
+++
+++	data_len = num_rootpd_args + num_userpds * sizeof(*entry);
+++	if (sizeof(*header) + data_len > WCSS_BOOTARGS_SMEM_SIZE)
+++		return -E2BIG;
+++
++ 	bootargs = kzalloc(WCSS_BOOTARGS_SMEM_SIZE, GFP_KERNEL);
++ 	if (!bootargs)
++ 		return -ENOMEM;
++ 
++ 	header = bootargs;
++ 	header->version = cpu_to_le16(WCSS_BOOTARGS_VERSION);
++-	header->data_len = cpu_to_le16(num_userpds * sizeof(*entry));
++-	entry = bootargs + sizeof(*header);
+++	header->data_len = cpu_to_le16(data_len);
+++
+++	args = bootargs + sizeof(*header);
+++	for (i = 0; i < num_rootpd_args; i++) {
+++		ret = of_property_read_u32_index(wcss->dev->of_node,
+++						 "boot-args", i, &val);
+++		if (ret)
+++			goto out_free;
+++		if (val > U8_MAX) {
+++			ret = -EINVAL;
+++			goto out_free;
+++		}
+++		args[i] = val;
+++	}
+++
+++	entry = (struct wcss_userpd_bootargs *)(args + num_rootpd_args);
++ 
++ 	for (i = 0; i < num_userpds; i++, entry++) {
++ 		ret = of_property_read_string_index(wcss->dev->of_node,
++@@ -245,7 +275,11 @@
++ 
++ 		entry->header.type = WCSS_USERPD_BOOTARGS_TYPE;
++ 		entry->header.length = sizeof(*entry) - sizeof(entry->header);
++-		entry->pid = WCSS_USERPD_FIRST_PID + i;
+++		/* PIDs count up from the first UserPD unless "upd-pids" names them */
+++		if (of_property_read_u32_index(wcss->dev->of_node, "upd-pids",
+++					       i, &val))
+++			val = WCSS_USERPD_FIRST_PID + i;
+++		entry->pid = val;
++ 		entry->boot_addr = cpu_to_le32(ehdr->e_entry);
++ 		entry->data_size = cpu_to_le32(image_size);
++ 		dev_info(wcss->dev,
