@@ -96,7 +96,7 @@ the bootloader and calibration as they were, so the recovery page stays availabl
 ## Check your download
 
 GitHub signs a record for each release file that says which version of this repository it was built
-from. You can check it with the [GitHub CLI](https://cli.github.com):
+from. You can check it with the [GitHub CLI](https://cli.github.com), version 2.49 or newer:
 
 ```sh
 gh attestation verify FILE --repo gregordinary/gl-be3600-firmware
