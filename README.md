@@ -141,6 +141,9 @@ from. You can check it with the [GitHub CLI](https://cli.github.com), version 2.
 gh attestation verify FILE --repo gregordinary/gl-be3600-firmware
 ```
 
+You need to be signed in to a GitHub account (`gh auth login`). If the check ends in an error such as
+`HTTP 404: Not Found`, there is no record for that file, so don't install it.
+
 This confirms that the file came from the public build here and hasn't been changed since. You are
 still trusting GitHub, OpenWrt, the authors of the patches, and the closed Wi-Fi files described
 below.
