@@ -1,7 +1,16 @@
 name: Build
 
 on:
+  # Once a week, see if the patches still work with the latest OpenWrt. These
+  # builds are for testing: they are not signed and never become a release.
+  schedule:
+    - cron: '23 4 * * 1'
   workflow_dispatch:
+    inputs:
+      latest:
+        description: Build the latest OpenWrt instead of the pinned version
+        type: boolean
+        default: false
   pull_request:
   push:
     tags: ['v*']
@@ -19,6 +28,8 @@ jobs:
     timeout-minutes: 350
     permissions:
       contents: read
+    env:
+      LATEST: ${{ github.event_name == 'schedule' || inputs.latest == true }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,8 +48,31 @@ jobs:
             libncurses-dev libssl-dev python3-setuptools rsync swig \
             unzip zlib1g-dev file wget curl zstd
 
+      - name: Move to the latest OpenWrt
+        if: env.LATEST == 'true'
+        run: scripts/update.sh
+
       - name: Get the source and apply the patches
         run: scripts/prepare.sh
+
+      # Also when a patch no longer applies: that is when a fix would be missed
+      - name: List the security fixes since the pinned version
+        if: ${{ !cancelled() && env.LATEST == 'true' }}
+        run: |
+          old=$(git show HEAD:source.conf | sed -n 's/^OPENWRT_COMMIT=//p')
+          . ./source.conf
+          fixes=$(git -C openwrt log --format='%cs %h %s' -i --grep='CVE-[0-9]' \
+            "$old..$OPENWRT_COMMIT" | tr -d '`')
+          {
+            echo "## Untested build of the latest OpenWrt"
+            echo
+            echo "[Changes since the pinned version](https://github.com/openwrt/openwrt/compare/$old...$OPENWRT_COMMIT)."
+            echo "Those that mention a CVE number, for all devices and packages:"
+            echo
+            echo '```'
+            echo "${fixes:-None}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       # Every file in here is checked against a hash before it is used
       - name: Restore the source downloads
@@ -55,15 +89,20 @@ jobs:
         if: always()
         run: df -h /
 
+      # With these two files, the same version can be built again
+      - name: Add the versions to the test build
+        if: env.LATEST == 'true'
+        run: cp source.conf feeds.conf out/
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: gl-be3600
+          name: ${{ env.LATEST == 'true' && 'gl-be3600-untested' || 'gl-be3600' }}
           path: out/
           if-no-files-found: error
 
   release:
     name: Sign and draft the release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-24.04
     permissions:

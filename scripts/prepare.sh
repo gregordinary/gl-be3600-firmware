@@ -19,11 +19,12 @@ git clone --filter=blob:none --no-checkout "$OPENWRT_URL" "$dir"
 cd "$dir"
 git checkout -q -b gl-be3600 "$OPENWRT_COMMIT"
 
-# A fixed committer and fixed dates give everyone the same commits. The date of
-# the last patch becomes the build date inside the image.
+# A fixed committer and a fixed date give everyone the same commits. The date of
+# the OpenWrt version becomes the build date inside the image.
 GIT_COMMITTER_NAME=builder GIT_COMMITTER_EMAIL=builder@buildhost TZ=UTC \
+	GIT_COMMITTER_DATE="$(git log -1 --format=%cI)" \
 	git -c commit.gpgsign=false -c core.autocrlf=false \
-	am --quiet --whitespace=nowarn --committer-date-is-author-date "$repo"/patches/*.patch
+	am --quiet --whitespace=nowarn "$repo"/patches/*.patch
 
 cp "$repo/feeds.conf" feeds.conf
 ./scripts/feeds update -a

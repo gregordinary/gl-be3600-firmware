@@ -66,7 +66,7 @@ with it.
 
 ## Move to a newer OpenWrt
 
-1. Put the new commit into `source.conf`, and the matching feed commits into `feeds.conf`.
+1. Run `scripts/update.sh`. It puts the latest commits into `source.conf` and `feeds.conf`.
 2. Remove the `openwrt` directory and run `scripts/prepare.sh`.
 3. If a patch no longer applies, `git am` stops at it. Fix the conflict in the `openwrt` directory
    and run `git am --continue`.
@@ -76,3 +76,13 @@ with it.
    git format-patch --zero-commit --no-signature --no-stat -N --full-index \
        -o ../patches THE_NEW_COMMIT..HEAD
    ```
+
+## How a release is made
+
+1. Every Monday, the workflow moves to the latest OpenWrt and builds it. The page of the
+   [workflow run](https://github.com/gregordinary/gl-be3600-firmware/actions/workflows/build.yml) lists
+   the security fixes since the pinned version, and holds the images as `gl-be3600-untested`.
+2. The maintainer tests one of these builds on a router.
+3. The `source.conf` and `feeds.conf` from that build are committed here, and the commit gets a tag.
+4. GitHub builds the tag, signs the files, and drafts the release. Its checksums are compared with
+   those of the tested build before it is published.

@@ -132,6 +132,23 @@ In the web interface, go to **System > Backup / Flash Firmware** and choose the 
 Use the same recovery page with the firmware you downloaded from GL.iNet. Installing this image leaves
 the bootloader and calibration as they were, so the recovery page stays available.
 
+## New releases
+
+Routers don't update themselves, so it's worth hearing about new releases, which also bring OpenWrt's
+security fixes. On GitHub, choose **Watch > Custom > Releases** at the top of this page. Then follow
+[Update](#update).
+
+GitHub also builds the latest OpenWrt with these patches once a week, to show early when something
+needs fixing. Nobody has tried those builds on a router. One becomes a release only after it has been
+tested.
+
+### Official OpenWrt support
+
+OpenWrt doesn't support this router yet. The first step is
+[pull request 23161](https://github.com/openwrt/openwrt/pull/23161), which adds its processor family,
+the IPQ53xx. The GL-BE3600 itself would come after that, in a pull request of its own. Once OpenWrt has
+both, you won't need this project anymore.
+
 ## Check your download
 
 GitHub signs a record for each release file that says which version of this repository it was built
