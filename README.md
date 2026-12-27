@@ -48,19 +48,23 @@ publish packages for this router's processor family yet.
 
 ## Before you install
 
-Back up your router while it still runs GL.iNet's firmware. The backup includes your unit's own Wi-Fi
-calibration, which can't be downloaded again if it is lost. To make one:
+Back up your router while it still runs GL.iNet's firmware. GL.iNet's download holds only the main
+system. It doesn't include the bootloader or your unit's own Wi-Fi calibration and addresses, so if
+those are ever damaged, this backup is what you would restore them from. Installing this firmware
+doesn't change them, but a mistake with a flash command could.
 
-1. Connect your computer to the router and copy each flash partition over SSH, using the commands for
+To make the backup:
+
+1. Connect your computer to the router and copy partitions 0 to 14 over SSH, using the commands for
    your system below. Run them one line at a time. SSH asks for the router's admin password for every
-   file, and the whole backup takes about 535 MB.
+   file, and the files take about 19 MB.
 
    **Linux or macOS**, in a terminal:
 
    ```sh
    mkdir be3600-backup && cd be3600-backup
    ssh root@192.168.8.1 cat /proc/mtd > proc-mtd.txt
-   for n in $(seq 0 15); do ssh root@192.168.8.1 cat /dev/mtd$n > mtd$n.bin; done
+   for n in $(seq 0 14); do ssh root@192.168.8.1 cat /dev/mtd$n > mtd$n.bin; done
    ```
 
    Then check the calibration partition, `mtd11`. This prints `OK` if your copy matches the router:
@@ -75,7 +79,7 @@ calibration, which can't be downloaded again if it is lost. To make one:
    ```bat
    mkdir be3600-backup && cd be3600-backup
    ssh root@192.168.8.1 cat /proc/mtd > proc-mtd.txt
-   for /L %n in (0,1,15) do ssh root@192.168.8.1 cat /dev/mtd%n > mtd%n.bin
+   for /L %n in (0,1,14) do ssh root@192.168.8.1 cat /dev/mtd%n > mtd%n.bin
    ```
 
    Then check the calibration partition, `mtd11`. Both commands should print the same long checksum:
@@ -86,6 +90,13 @@ calibration, which can't be downloaded again if it is lost. To make one:
    ```
 
    If Windows can't find `ssh`, add **OpenSSH Client** under **Optional features** in Settings.
+
+   The remaining partition, `mtd15`, is GL.iNet's system and your settings. To keep a copy of that too,
+   run this in the same window. It works on all three systems and takes another 516 MB:
+
+   ```sh
+   ssh root@192.168.8.1 cat /dev/mtd15 > mtd15.bin
+   ```
 
 2. Store the backup somewhere safe and private. It contains your unit's serial number and addresses.
 3. Download GL.iNet's firmware for the GL-BE3600 from <https://dl.gl-inet.com>, in case you want to
