@@ -3,6 +3,9 @@
 # Usage: scripts/prepare.sh [DIR]      DIR defaults to ./openwrt
 set -eu
 
+# File permissions end up in the image, so don't take them from the user's setting
+umask 022
+
 repo=$(cd "$(dirname "$0")/.." && pwd)
 dir=${1:-$repo/openwrt}
 . "$repo/source.conf"

@@ -4,6 +4,9 @@
 # JOBS sets the number of parallel jobs. It defaults to the number of CPUs.
 set -eu
 
+# File permissions end up in the image, so don't take them from the user's setting
+umask 022
+
 repo=$(cd "$(dirname "$0")/.." && pwd)
 dir=${1:-$repo/openwrt}
 out=${2:-$repo/out}

@@ -45,10 +45,9 @@ cd out
 sha256sum -c /path/to/the/release/sha256sums
 ```
 
-The checksums are expected to match. Two builds on one computer, in different folders and with
-different numbers of parallel jobs, gave identical files. A match between two different computers
-hasn't been tested yet, so please [open an issue](https://github.com/gregordinary/gl-be3600-firmware/issues)
-if yours differs.
+The checksums are expected to match. A build on GitHub and one on a private computer gave identical
+files. If yours differs, please
+[open an issue](https://github.com/gregordinary/gl-be3600-firmware/issues).
 
 ## Add packages
 
