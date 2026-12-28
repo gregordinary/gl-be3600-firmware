@@ -36,10 +36,6 @@ already runs [this firmware](../README.md#install).
 The router restarts, and the lights come on. The page talks about a backup because LuCI installs the
 archive the way it restores one: it unpacks the files over the system.
 
-> [!NOTE]
-> Release `v2026.12.27` doesn't have this file. If there's no newer release yet, make the archive
-> yourself with `screen-status/make-archive.sh`, or copy the files by hand.
-
 ### By hand
 
 These steps show everything the archive does. Run the first block on your computer:

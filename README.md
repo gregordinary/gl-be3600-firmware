@@ -18,7 +18,7 @@ You can also [build it yourself](BUILDING.md).
 
 ## Image contents
 
-- OpenWrt's development version from December 26, 2026, with Linux 6.18
+- OpenWrt's development version from December 28, 2026, with Linux 6.18
 - [Patches](patches/README.md) that add support for the GL-BE3600
 - Qualcomm's Wi-Fi firmware, version 1.6 (`WLAN.WBE.1.6-01342`)
 - LuCI, OpenWrt's web interface
@@ -34,7 +34,7 @@ install.
 |---|---|
 | WAN and LAN ports | Work at 1G. 2.5G is untested |
 | 2.4 GHz and 5 GHz Wi-Fi | Work with WPA2 and WPA3, including after restarts and power loss. 160 MHz is untested |
-| Updating from the web interface | Works |
+| Updating from the web interface | Works, and keeps your settings |
 | Going back to GL.iNet's firmware | Works, tested with version 4.10.3 |
 | Touchscreen | Works, and stays off until a program uses it. See [Use the screen](#use-the-screen) |
 | Slide switch | Works, and does nothing until a program uses it |
