@@ -34,6 +34,7 @@ cp ./*-squashfs-factory.bin ./*-squashfs-sysupgrade.bin ./*.manifest \
 cd "$dir/dl"
 cp ath12k-firmware-*-LICENSE.qca_firmware "$out/LICENSE.qca_firmware"
 tar -xOf ath12k-firmware-*-IPQ5332.tar --wildcards '*/Notice.txt' > "$out/NOTICE.qca_firmware.txt"
+"$repo/screen-status/make-archive.sh" "$out"
 cd "$out"
-sha256sum ./*.bin ./*.manifest ./*.buildinfo ./*qca_firmware* | sed 's, \./, ,' > sha256sums
+sha256sum ./*.bin ./*.manifest ./*.buildinfo ./*qca_firmware* ./*.tar.gz | sed 's, \./, ,' > sha256sums
 cat sha256sums

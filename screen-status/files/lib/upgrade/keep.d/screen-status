@@ -1,0 +1,6 @@
+/usr/sbin/screen-status
+/usr/share/screen-status/
+/etc/init.d/screen-status
+/etc/rc.d/S15screen-status
+/etc/config/screen-status
+/lib/upgrade/keep.d/screen-status

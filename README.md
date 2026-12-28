@@ -16,7 +16,7 @@ You can also [build it yourself](BUILDING.md).
 > This is test firmware, and it has been tested on one unit. Please read
 > [Before you install](#before-you-install) first.
 
-## What's in the image
+## Image contents
 
 - OpenWrt's development version from December 26, 2026, with Linux 6.18
 - [Patches](patches/README.md) that add support for the GL-BE3600
@@ -30,16 +30,19 @@ install.
 
 ## What works
 
-These have been tested:
+| Feature | Status |
+|---|---|
+| WAN and LAN ports | Work at 1G. 2.5G is untested |
+| 2.4 GHz and 5 GHz Wi-Fi | Work with WPA2 and WPA3, including after restarts and power loss. 160 MHz is untested |
+| Updating from the web interface | Works |
+| Going back to GL.iNet's firmware | Works, tested with version 4.10.3 |
+| Touchscreen | Works, and stays off until a program uses it. See [Use the screen](#use-the-screen) |
+| Slide switch | Works, and does nothing until a program uses it |
+| USB 3 drives | Untested |
+| Long-term use | Untested |
 
-- Internet and local network through the WAN and LAN ports
-- 2.4 GHz and 5 GHz Wi-Fi with WPA2 and WPA3, including after restarts and power loss
-- Updating from the web interface
-- The touchscreen and the slide switch, which are ready for software to use
-
-Still to be tested are 2.5G Ethernet speeds, USB 3 drives, 160 MHz Wi-Fi and long-term use. If you try
-one of them, please [open an issue](https://github.com/gregordinary/gl-be3600-firmware/issues) and say
-how it went.
+If you try one of the untested ones, please
+[open an issue](https://github.com/gregordinary/gl-be3600-firmware/issues) and say how it went.
 
 Most OpenWrt packages install as usual. The exception is anything that needs its own kernel module,
 such as WireGuard or SQM. You can add those by [building your own image](BUILDING.md#add-packages).
@@ -48,10 +51,10 @@ publish packages for this router's processor family yet.
 
 ## Before you install
 
-Back up your router while it still runs GL.iNet's firmware. GL.iNet's download holds only the main
-system. It doesn't include the bootloader or your unit's own Wi-Fi calibration and addresses, so if
-those are ever damaged, this backup is what you would restore them from. Installing this firmware
-doesn't change them, but a mistake with a flash command could.
+Back up your router while it still runs GL.iNet's firmware. GL.iNet's download only has the main
+system in it. The bootloader and your unit's own Wi-Fi calibration and addresses aren't included, so
+keep this backup in case they're ever damaged. Installing this firmware doesn't change them, but a
+mistake with a flash command could.
 
 To make the backup:
 
@@ -82,7 +85,8 @@ To make the backup:
    for /L %n in (0,1,14) do ssh root@192.168.8.1 cat /dev/mtd%n > mtd%n.bin
    ```
 
-   Then check the calibration partition, `mtd11`. Both commands should print the same long checksum:
+   Then check the calibration partition, `mtd11`. Your copy is good if both commands print the
+   same long checksum:
 
    ```bat
    ssh root@192.168.8.1 sha256sum /dev/mtd11
@@ -129,8 +133,19 @@ In the web interface, go to **System > Backup / Flash Firmware** and choose the 
 
 ### Go back to GL.iNet's firmware
 
-Use the same recovery page with the firmware you downloaded from GL.iNet. Installing this image leaves
-the bootloader and calibration as they were, so the recovery page stays available.
+Use the same recovery page with the firmware you downloaded from GL.iNet. The page is still there,
+because installing this image leaves the bootloader and calibration as they were. GL.iNet's firmware
+starts with its default settings, at `http://192.168.8.1`.
+
+## Use the screen
+
+The screen is off by default. The optional [status lights](screen-status/README.md) show the state of
+the WAN, LAN and Wi-Fi, and blink when data moves:
+
+![Five icons in a row: power, WAN at 2.5G, LAN at 1G, 2.4 GHz and 5 GHz](screen-status/preview.png)
+
+They install from the web interface, with a file from the releases page. The same folder has a guide
+to [changing what the screen shows](screen-status/CUSTOMIZING.md).
 
 ## New releases
 

@@ -1,0 +1,231 @@
+#!/usr/bin/ucode
+// Status lights on the GL-BE3600's screen: power, WAN, LAN and both Wi-Fi bands.
+// The color and the text show the state. An icon blinks when its link carries data.
+// usage: screen-status [BRIGHTNESS 0-11]
+'use strict';
+
+import { open, readfile, writefile } from "fs";
+import * as ubus from "ubus";
+import * as uloop from "uloop";
+
+const FB = "/dev/fb0", BACKLIGHT = "/sys/class/backlight/backlight/brightness";
+const WIDTH = 284, HEIGHT = 76, CELL = 56;
+const TICK = 100;		// ms between activity checks, the length of a blink
+const LINK_TICKS = 5;		// look at the Ethernet links every 5 ticks
+const WIFI_TICKS = 20;		// ask for the Wi-Fi state every 20 ticks
+
+const GREEN = [ 40, 220, 80 ], CYAN = [ 40, 190, 255 ], AMBER = [ 255, 165, 0 ],
+      GREY = [ 80, 80, 80 ], WHITE = [ 215, 215, 215 ];
+
+const assets = json(readfile("/usr/share/screen-status/assets.json"));
+
+// The five lights, from left to right. Each one fills CELL x HEIGHT pixels.
+const cells = [
+	{ icon: "power", label: "PWR", color: GREEN, value: "ON", devs: [] },
+	{ icon: "wan", label: "WAN", color: GREY, value: "-", port: "wan", devs: [ "wan" ] },
+	{ icon: "lan", label: "LAN", color: GREY, value: "-", port: "lan", devs: [ "lan" ] },
+	{ icon: "wifi", label: "2.4 GHz", color: GREY, value: "-", band: "2g", devs: [] },
+	{ icon: "wifi", label: "5 GHz", color: GREY, value: "-", band: "5g", devs: [] },
+];
+
+// The 16 opacities of a color on black, as RGB565 pixels, low byte first
+let palettes = {};
+function palette(color, dim) {
+	let key = join(",", color) + (dim ? "d" : "");
+
+	return palettes[key] ??= map([ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 ], (a) => {
+		let c = map(color, (v) => int(v * a / (dim ? 90 : 15)));
+		let p = ((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3);
+
+		return chr(p & 255, p >> 8);
+	});
+}
+
+const BLACK = chr(0, 0);
+function black(n) {
+	let s = "";
+
+	while (n-- > 0)
+		s += BLACK;
+
+	return s;
+}
+
+// Rows of hex digits to rows of pixels, centered in a cell. Cuts off what doesn't fit.
+function paint(rows, colors) {
+	rows = map(rows, (row) => substr(row, 0, CELL));
+
+	let left = int((CELL - length(rows[0])) / 2);
+	let before = black(left), after = black(CELL - left - length(rows[0]));
+
+	return map(rows, (row) =>
+		before + join("", map(split(row, ""), (d) => colors[hex(d)])) + after);
+}
+
+function text(font, str) {
+	let glyphs = map(split(str, ""), (c) => font[c] ?? font["?"]);
+
+	return map(glyphs[0], (_, y) => join("", map(glyphs, (g) => g[y])));
+}
+
+let painted = {};
+function paint_cell(cell, dim) {
+	let key = join("|", [ cell.icon, cell.label, cell.value, join(",", cell.color), dim ]);
+
+	if (painted[key])
+		return painted[key];
+
+	let gap = (n) => map(split(substr("                    ", 0, n), ""), () => black(CELL));
+	let rows = [
+		...gap(4),
+		...paint(assets.icon[cell.icon], palette(cell.color, dim)),
+		...gap(4),
+		...paint(text(assets.label, cell.label), palette(WHITE)),
+		...gap(1),
+		...paint(text(assets.value, cell.value), palette(cell.color)),
+	];
+
+	while (length(rows) < HEIGHT)
+		push(rows, black(CELL));
+
+	return painted[key] = rows;
+}
+
+let fb = open(FB, "r+");
+if (!fb) {
+	warn(`cannot open ${FB}\n`);
+	exit(1);
+}
+
+const MARGIN = black((WIDTH - CELL * length(cells)) / 2);
+let shown;
+function draw() {
+	let key = join("|", map(cells, (c) => join(",", [ c.value, ...c.color, c.dim ])));
+
+	if (key == shown)
+		return;
+
+	let parts = map(cells, (c) => paint_cell(c, c.dim)), frame = "";
+	for (let y = 0; y < HEIGHT; y++)
+		frame += MARGIN + join("", map(parts, (p) => p[y])) + MARGIN;
+
+	fb.seek(0);
+	fb.write(frame);
+	fb.flush();
+	shown = key;
+}
+
+function sysfs(dev, name) {
+	return trim(readfile(`/sys/class/net/${dev}/${name}`) ?? "");
+}
+
+function show(cell, color, value) {
+	cell.color = color;
+	cell.value = value;
+}
+
+function check_ports() {
+	for (let cell in cells) {
+		if (!cell.port)
+			continue;
+
+		// both files give an error while the port is switched off
+		let speed = int(sysfs(cell.port, "speed")) || 0;
+
+		if (sysfs(cell.port, "carrier") != "1")
+			show(cell, GREY, "-");
+		else if (speed >= 1000)
+			show(cell, speed > 1000 ? CYAN : GREEN, `${speed / 1000.0}G`);
+		else if (speed > 0)
+			show(cell, AMBER, `${speed}M`);
+		else
+			show(cell, AMBER, "UP");
+	}
+}
+
+let bus;
+function check_wifi() {
+	bus ??= ubus.connect();
+
+	let radios = bus?.call("network.wireless", "status");
+	if (!radios)
+		bus = null;		// not started yet, or restarted: connect again
+
+	for (let cell in cells) {
+		if (!cell.band)
+			continue;
+
+		let on = false, enabled = false;
+		cell.devs = [];
+
+		for (let name, radio in radios) {
+			if (radio.config?.band != cell.band || radio.disabled)
+				continue;
+
+			for (let iface in radio.interfaces) {
+				enabled = true;
+				if (!iface.ifname)
+					continue;
+
+				push(cell.devs, iface.ifname);
+				on ||= sysfs(iface.ifname, "carrier") == "1";
+			}
+		}
+
+		if (on)
+			show(cell, GREEN, "ON");
+		else if (enabled)
+			show(cell, AMBER, "WAIT");
+		else
+			show(cell, GREY, "OFF");
+	}
+}
+
+let packets = {};
+function check_activity() {
+	let now = {};
+
+	for (let line in split(readfile("/proc/net/dev") ?? "", "\n")) {
+		let m = match(line, /^ *([^ :]+): *(.*)$/);
+		if (!m)
+			continue;
+
+		let f = split(m[2], / +/);
+		now[m[1]] = `${f[1]} ${f[9]}`;		// packets received and sent
+	}
+
+	for (let cell in cells) {
+		let active = false;
+
+		for (let dev in cell.devs)
+			active ||= packets[dev] != null && now[dev] != null && packets[dev] != now[dev];
+
+		// one tick dark, then at least one tick lit
+		cell.dim = active && !cell.dim;
+	}
+
+	packets = now;
+}
+
+let ticks = 0;
+function tick() {
+	if (ticks % LINK_TICKS == 0)
+		check_ports();
+	if (ticks % WIFI_TICKS == 0)
+		check_wifi();
+	ticks++;
+
+	check_activity();
+	draw();
+}
+
+uloop.init();
+tick();
+writefile(BACKLIGHT, `${ARGV[0] ?? 6}`);
+let timer = uloop.interval(TICK, tick);
+uloop.run();			// until SIGTERM
+
+writefile(BACKLIGHT, "0");
+fb.seek(0);
+fb.write(black(WIDTH * HEIGHT));
+fb.close();

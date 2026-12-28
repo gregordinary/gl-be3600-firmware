@@ -1,0 +1,4 @@
+
+config screen-status 'main'
+	# 0 (off) to 11
+	option brightness '6'

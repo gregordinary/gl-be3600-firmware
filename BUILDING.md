@@ -24,7 +24,8 @@ cd gl-be3600-firmware
 scripts/build.sh
 ```
 
-The images and their checksums are in `out/` afterwards. To build a release, check out its tag first.
+The images, the [status lights](screen-status/README.md) archive and their checksums are in `out/`
+afterwards. To build a release, check out its tag first.
 
 Two scripts do the work, and both are short enough to read first:
 
@@ -77,7 +78,7 @@ with it.
        -o ../patches THE_NEW_COMMIT..HEAD
    ```
 
-## How a release is made
+## Release process
 
 1. Every Monday, the workflow moves to the latest OpenWrt and builds it. The page of the
    [workflow run](https://github.com/gregordinary/gl-be3600-firmware/actions/workflows/build.yml) lists
