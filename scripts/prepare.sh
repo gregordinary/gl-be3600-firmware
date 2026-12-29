@@ -28,6 +28,11 @@ GIT_COMMITTER_NAME=builder GIT_COMMITTER_EMAIL=builder@buildhost TZ=UTC \
 
 cp "$repo/feeds.conf" feeds.conf
 ./scripts/feeds update -a
+
+# LuCI puts the name of its branch in the image. It finds that name only while the
+# pinned commit is the newest one, so name the branch here to get the same image later.
+git -C feeds/luci update-ref refs/remotes/origin/master HEAD
+
 ./scripts/feeds install -a
 
 cp "$repo/gl-be3600.config" .config
